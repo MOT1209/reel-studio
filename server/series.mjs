@@ -145,7 +145,10 @@ export async function stopSeries(id) {
 function startSeriesProject(pid) {
   const p = P.getProject(pid);
   if (!p?.series) return P.runPipeline(pid);
-  if (P.isRunning(pid) || current?.projectId === pid) return false;
+  if (P.isRunning(pid)) return false;
+  // the render was just approved: nothing left to queue, only the finishing work (thumbnail, automatic publish)
+  if (P.STAGES.every((k) => p.stages[k].status === 'done')) return P.runPipeline(pid);
+  // still `current` but its pipeline ended (its thumbnail is being made): queue it — it runs right after
   const i = queue.findIndex((q) => q.projectId === pid);
   if (i >= 0) queue.splice(i, 1);
   queue.unshift({ seriesId: p.series.id, projectId: pid });
