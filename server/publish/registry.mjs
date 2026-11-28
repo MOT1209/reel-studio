@@ -14,7 +14,7 @@ const BASE = {
     formats: ['mp4', 'mov', 'webm'], videoCodecs: ['h264', 'hevc', 'vp9', 'av1'],
     aspects: 'any', durationMaxSec: null, // long uploads need a verified account; checked by YouTube, not here
     shorts: { maxSec: 180, maxAspect: 1 }, // Shorts: up to 3 min, square or vertical
-    limits: { titleMax: 100, descriptionMax: 5000, tagsTotalMax: 500 },
+    limits: { titleMax: 100, descriptionMaxBytes: 5000, tagsTotalMax: 500 }, // the description limit is in UTF-8 bytes
     privacy: ['private', 'unlisted', 'public'],
     scheduling: 'queue', // Reel Studio's queue starts the upload at the scheduled time
     upload: 'resumable', statusPolling: false,
@@ -58,15 +58,33 @@ const BASE = {
 const CAPS_FILE = () => path.join(DATA_DIR, 'publish', 'capabilities.json');
 const adapters = new Map(); // platform → adapter
 
-function merge(a, b) {
-  if (!b || typeof b !== 'object' || Array.isArray(b)) return b === undefined ? a : b;
-  const out = { ...(a || {}) };
-  for (const [k, v] of Object.entries(b)) out[k] = merge(a?.[k], v);
-  return out;
+const kind = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
+/**
+ * Merges a local override into the built-in value. A field may only be replaced by a value of the same kind (a limit
+ * that is null by default may become a number), so a bad override can never break a platform; it is logged and ignored.
+ */
+function merge(base, over, where = '') {
+  if (over === undefined) return base;
+  const kb = kind(base), ko = kind(over);
+  if (kb === 'object' && ko === 'object') {
+    const out = { ...base };
+    for (const [k, v] of Object.entries(over)) out[k] = merge(base[k], v, `${where}.${k}`);
+    return out;
+  }
+  if (base === undefined || kb === ko || (kb === 'null' && ['number', 'string'].includes(ko)) || (ko === 'null' && ['number', 'string'].includes(kb))) {
+    if (ko === 'array' && kb === 'array' && over.some((x) => kind(x) !== kind(base[0] ?? x))) { slog('warn', `publish/capabilities.json: ${where.slice(1)} ignored (wrong item type)`); return base; }
+    return over;
+  }
+  slog('warn', `publish/capabilities.json: ${where.slice(1)} ignored (expected ${kb}, got ${ko})`);
+  return base;
 }
 function overrides() {
-  try { return JSON.parse(fs.readFileSync(CAPS_FILE(), 'utf8')); }
+  let o;
+  try { o = JSON.parse(fs.readFileSync(CAPS_FILE(), 'utf8')); }
   catch (e) { if (e.code !== 'ENOENT') slog('warn', 'publish/capabilities.json ignored', { err: e.message }); return {}; }
+  if (kind(o) !== 'object') { slog('warn', 'publish/capabilities.json ignored (the root must be an object of platforms)'); return {}; }
+  for (const [k, v] of Object.entries(o)) if (kind(v) !== 'object') { slog('warn', `publish/capabilities.json: ${k} ignored (must be an object)`); delete o[k]; }
+  return o;
 }
 
 /** Capabilities of every known platform (with local overrides). */
@@ -74,7 +92,7 @@ export function capabilities() {
   const o = overrides(), out = {};
   for (const id of new Set([...Object.keys(BASE), ...adapters.keys()])) {
     const base = BASE[id] || adapters.get(id)?.capabilities || { name: id };
-    out[id] = { ...merge(base, o[id]), id, implemented: adapters.has(id) };
+    out[id] = { ...merge(base, o[id], `.${id}`), id, implemented: adapters.has(id) };
   }
   return out;
 }

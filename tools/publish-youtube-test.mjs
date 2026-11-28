@@ -110,7 +110,7 @@ await test('expired session (404) mid-upload: a new session, the upload still co
   const l = await last(), s = await stats();
   assert.equal(l.sha1, sha1(video));
   assert.equal(s.sessions, 2, 'exactly one new session');
-  assert.equal(st.get(), null, 'session forgotten after success');
+  assert.match(st.get()?.videoId || '', /^mockVid/, 'the session remembers the uploaded video until the queue records it');
 });
 
 await test('resume from a saved session: only the missing bytes are sent; a stale saved session starts over', async () => {
@@ -156,6 +156,49 @@ await test('quota: a clear, current message (no hard-coded "6 videos a day"), no
   await assert.rejects(YT.uploadVideo(video, META), (e) => e.code === 'invalid_metadata' && !e.retryable);
 });
 
+await test('review fixes: a probe that fails is retried before any bytes are sent again (no write at a stale offset)', async () => {
+  await reset(); await control({ failChunks: [null, { drop: 'after' }], failProbes: 2 });
+  await YT.uploadVideo(video, META, { session: store() });
+  const l = await last(), st = await stats();
+  assert.equal(l.sha1, sha1(video));
+  assert.equal(st.dupBytes, 0, 'nothing resent before YouTube said where it was');
+  assert.ok(st.probes >= 3);
+});
+
+await test('review fixes: a dropped connection when opening the session is a retryable network error', async () => {
+  await reset(); await control({ initFail: { drop: true } });
+  await assert.rejects(YT.uploadVideo(video, META), (e) => e.code === 'network' && e.retryable === true);
+});
+
+await test('review fixes: a probe answered 401 twice stops with an auth error (one refresh, no loop)', async () => {
+  await reset();
+  const st = store();
+  const ctl = new AbortController();
+  await assert.rejects(YT.uploadVideo(video, META, { session: st, signal: ctl.signal, onProgress: (f) => { if (f >= 0.3) ctl.abort(); } }));
+  await control({ probe401: 5 });
+  await assert.rejects(YT.uploadVideo(video, META, { session: st }), (e) => e.code === 'auth');
+  assert.ok((await stats()).probes <= 2, 'at most one retry after a refresh');
+  await control({ probe401: 0 });
+});
+
+await test('review fixes: a session that already holds the video id never uploads again', async () => {
+  await reset();
+  const st = store(); st.set({ uri: 'http://127.0.0.1:9/never', size: fs.statSync(video).size, mtimeMs: Math.round(fs.statSync(video).mtimeMs), createdAt: Date.now(), videoId: 'mockVidDONE', privacy: 'unlisted' });
+  const r = await YT.uploadVideo(video, META, { session: st });
+  assert.equal(r.videoId, 'mockVidDONE');
+  const x = await stats();
+  assert.equal(x.sessions + x.probes + x.chunks, 0, 'no request to YouTube for the video');
+});
+
+await test('review fixes: the description limit is 5000 UTF-8 bytes (Arabic letters count 2)', async () => {
+  const p = renderedProject('وصف طويل');
+  assert.throws(() => Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { description: 'ع'.repeat(3000) } } }), (e) => e.status === 400 && /بايت/.test(e.message));
+  const long = { topic: 't', script: { title: 'عنوان', text: 'ع'.repeat(4000) }, stages: {}, render: { duration: 30, width: 1080, height: 1920 } };
+  const d = YT.videoMetadata(long).description;
+  assert.ok(Buffer.byteLength(d) <= 5000, Buffer.byteLength(d));
+  assert.equal(YT.sliceBytes('أبج', 5), 'أب', 'cut on a character boundary');
+});
+
 await test('Shorts: decided from duration AND aspect ratio', async () => {
   assert.ok(YT.shortsCheck({ duration: 60, width: 1080, height: 1920 }).eligible);
   assert.ok(YT.shortsCheck({ duration: 60, width: 1080, height: 1080 }).eligible, 'square is fine');
@@ -197,7 +240,21 @@ await test('playlist + thumbnail after the upload; a refused thumbnail is a warn
   const p = renderedProject('قائمة تشغيل');
   fs.writeFileSync(path.join(P.projectDir(p.id), 'thumb.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]));
   assert.throws(() => Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { thumbnail: '../../etc/passwd' } } }), (e) => e.status === 400, 'no paths outside the project');
-  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { playlistId: 'PLmock123', thumbnail: 'thumb.jpg' } } }).jobs[0];
+  // linked without the playlist permission: the video publishes, the playlist step is a warning and is not even tried
+  const j0 = Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { playlistId: 'PLmock123' } } }).jobs[0];
+  await until('published', () => J.getJob(j0.id).status === 'published');
+  assert.ok(J.getJob(j0.id).warnings.some((w) => /صلاحية قوائم التشغيل/.test(w)));
+  assert.equal((await stats()).playlist.length, 0);
+  // a Playlist ID in the settings makes the next link ask for the playlist scope
+  updateSettings({ youtube: { playlistId: 'PLmock123' } });
+  assert.match(YT.startAuth('http://127.0.0.1:4301/oauth/youtube/callback'), /auth%2Fyoutube(\+|&|$)/);
+  const hop = await fetch(YT.startAuth('http://127.0.0.1:4301/oauth/youtube/callback'), { redirect: 'manual' });
+  await YT.finishAuth(Object.fromEntries(new URL(hop.headers.get('location')).searchParams));
+  assert.equal(YT.youtubeStatus().channels.find((c) => c.id === 'UCmock').playlists, true);
+  updateSettings({ youtube: { playlistId: '' } });
+  const p2 = renderedProject('قائمة تشغيل ٢');
+  fs.writeFileSync(path.join(P.projectDir(p2.id), 'thumb.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]));
+  const j = Q.createJobs({ projectId: p2.id, targets: ['youtube'], metadata: { youtube: { playlistId: 'PLmock123', thumbnail: 'thumb.jpg' } } }).jobs[0];
   await until('published', () => J.getJob(j.id).status === 'published');
   const s = await stats();
   assert.deepEqual(s.playlist[0], { playlistId: 'PLmock123', videoId: J.getJob(j.id).remote.id });

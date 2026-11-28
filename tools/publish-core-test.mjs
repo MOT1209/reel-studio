@@ -72,7 +72,7 @@ await test('registry: data/publish/capabilities.json overrides a field without c
   fs.mkdirSync(path.join(process.env.RS_DATA_DIR, 'publish'), { recursive: true });
   fs.writeFileSync(path.join(process.env.RS_DATA_DIR, 'publish', 'capabilities.json'), JSON.stringify({ youtube: { limits: { titleMax: 70 } } }));
   assert.equal(R.capabilitiesOf('youtube').limits.titleMax, 70);
-  assert.equal(R.capabilitiesOf('youtube').limits.descriptionMax, 5000, 'other fields kept');
+  assert.equal(R.capabilitiesOf('youtube').limits.descriptionMaxBytes, 5000, 'other fields kept');
   fs.rmSync(path.join(process.env.RS_DATA_DIR, 'publish', 'capabilities.json'));
 });
 
@@ -251,6 +251,91 @@ await test('delete project: its jobs are cancelled and removed', async () => {
   const j = Q.createJobs({ projectId: p.id, targets: ['fake-b'], scheduledAt: new Date(Date.now() + 3600e3).toISOString() }).jobs[0];
   await P.deleteProject(p.id);
   assert.equal(job(j.id), null);
+});
+
+const PUB = path.join(process.env.RS_DATA_DIR, 'publish');
+
+await test('review fixes: a jobs.json that is not a job store is moved aside, never overwritten', async () => {
+  await Q.shutdown();
+  const file = path.join(PUB, 'jobs.json');
+  const keep = fs.readFileSync(file);
+  fs.writeFileSync(file, '{"jobs":{}}');
+  J._reload();
+  assert.equal(J.allJobs().length, 0, 'starts empty instead of crashing');
+  const aside = fs.readdirSync(PUB).filter((f) => f.startsWith('jobs.json.corrupt-'));
+  assert.equal(aside.length, 1);
+  assert.equal(fs.readFileSync(path.join(PUB, aside[0]), 'utf8'), '{"jobs":{}}', 'the original bytes are kept for recovery');
+  fs.rmSync(path.join(PUB, aside[0]));
+  fs.writeFileSync(file, keep);
+  J._reload(); Q.init();
+  assert.ok(J.allJobs().length > 0, 'the real store loads again');
+});
+
+await test('review fixes: a failed write leaves memory unchanged (no phantom job, no unsaved status)', async () => {
+  B.gate = null;
+  const p = renderedProject('قرص ممتلي');
+  const j = Q.createJobs({ projectId: p.id, targets: ['fake-b'], scheduledAt: new Date(Date.now() + 3600e3).toISOString() }).jobs[0];
+  const file = path.join(PUB, 'jobs.json');
+  const saved = fs.readFileSync(file);
+  fs.rmSync(file); fs.mkdirSync(file); fs.writeFileSync(path.join(file, 'x'), ''); // every write now fails
+  try {
+    const before = J.allJobs().length;
+    assert.throws(() => Q.createJobs({ projectId: renderedProject('تاني').id, targets: ['fake-b'] }), (e) => e.status === 507);
+    assert.equal(J.allJobs().length, before, 'the job that could not be saved is not in the queue');
+    assert.throws(() => J.setStatus(J.getJob(j.id), 'cancelled'), (e) => e.status === 507);
+    assert.equal(J.getJob(j.id).status, 'scheduled', 'status rolled back');
+  } finally { fs.rmSync(file, { recursive: true }); fs.writeFileSync(file, saved); }
+  await Q.cancelJob(j.id);
+});
+
+await test('review fixes: retrying a failed job is refused when another job already published the same video', async () => {
+  A.failures = [{ message: 'rejected', retryable: false, code: 'rejected' }];
+  const p = renderedProject('بديل');
+  const first = Q.createJobs({ projectId: p.id, targets: ['fake-a'] }).jobs[0];
+  await until('failed', () => job(first.id).status === 'failed');
+  const second = Q.createJobs({ projectId: p.id, targets: ['fake-a'] }).jobs[0]; // a failed job does not block a new one
+  await until('published', () => job(second.id).status === 'published');
+  assert.throws(() => Q.retryJob(first.id), (e) => e.status === 409 && e.duplicateOf === second.id);
+});
+
+await test('review fixes: linking the account updates the duplicate key; a job for an already published video is cancelled', async () => {
+  B.linked = false;
+  const p = renderedProject('ربط متأخر');
+  const waiting = Q.createJobs({ projectId: p.id, targets: ['fake-b'] }).jobs[0];
+  assert.equal(waiting.status, 'awaiting_account');
+  B.linked = true;
+  const other = Q.createJobs({ projectId: p.id, targets: ['fake-b'] }).jobs[0]; // same video, account now known
+  await until('published', () => job(other.id).status === 'published');
+  Q.accountsChanged('fake-b');
+  assert.equal(job(waiting.id).status, 'cancelled');
+  assert.equal(job(waiting.id).duplicateOf, other.id);
+  assert.match(job(waiting.id).dedupeKey, /fake-b-acct/);
+});
+
+await test('review fixes: editing the metadata of a failed job drops its upload session (the new metadata must be sent)', async () => {
+  A.failures = [{ message: 'later', retryable: false, code: 'rejected' }];
+  const p = renderedProject('تعديل بعد فشل');
+  const j = Q.createJobs({ projectId: p.id, targets: ['fake-a'] }).jobs[0];
+  await until('failed', () => job(j.id).status === 'failed');
+  assert.ok(job(j.id).session, 'the failed upload kept its session');
+  Q.updateJob(j.id, { metadata: { title: 'عنوان جديد' } });
+  assert.equal(job(j.id).session, null);
+  Q.retryJob(j.id);
+  await until('published', () => job(j.id).status === 'published');
+  assert.equal(A.calls.filter((c) => c.job === j.id).at(-1).resumed, null, 'a fresh upload, not the old session');
+});
+
+await test('review fixes: invalid capability overrides are ignored, valid partial ones still apply', async () => {
+  const f = path.join(PUB, 'capabilities.json');
+  fs.writeFileSync(f, 'null');
+  assert.deepEqual(R.capabilitiesOf('youtube').privacy, ['private', 'unlisted', 'public']);
+  fs.writeFileSync(f, JSON.stringify({ youtube: { privacy: null, limits: { titleMax: 'long', tagsTotalMax: 400 } }, tiktok: 5 }));
+  const c = R.capabilitiesOf('youtube');
+  assert.deepEqual(c.privacy, ['private', 'unlisted', 'public'], 'null does not replace a list');
+  assert.equal(c.limits.titleMax, 100, 'a string does not replace a number');
+  assert.equal(c.limits.tagsTotalMax, 400, 'a valid partial override applies');
+  assert.equal(R.capabilitiesOf('tiktok').name, 'TikTok');
+  fs.rmSync(f);
 });
 
 await Q.shutdown();

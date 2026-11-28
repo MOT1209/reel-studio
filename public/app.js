@@ -630,29 +630,43 @@ function projectChannels(p, channels) {
 }
 
 const pubDraft = {}; // project id → { pubPrivacy, pubKids, pubWhen } not yet sent
+const reviewDraft = {}; // job id → review form values not yet sent
 function bindPublishPanel(p) {
   const panel = $('#publishPanel');
   if (!panel) return;
   const jobApi = (id, action, body) => act(() => api(`/api/publish/jobs/${id}/${action}`, { method: 'POST', body: JSON.stringify(body || {}) }));
   const when = (el) => (el?.value ? new Date(el.value).toISOString() : null);
   $('#pubMode')?.addEventListener('change', (e) => act(() => api('/api/projects/' + p.id + '/options', { method: 'PUT', body: JSON.stringify({ publishMode: e.target.value }) })));
+  // review edits survive a panel rebuild (a project update arrives while you type): kept per job until approved/rejected
+  panel.querySelectorAll('.pubjob[data-status="awaiting_review"]').forEach((card) => {
+    const d = reviewDraft[card.dataset.job] || (reviewDraft[card.dataset.job] = {});
+    card.querySelectorAll('[data-f]').forEach((el) => {
+      if (d[el.dataset.f] != null) el.value = d[el.dataset.f];
+      el.addEventListener('input', () => { d[el.dataset.f] = el.value; });
+      el.addEventListener('change', () => { d[el.dataset.f] = el.value; });
+    });
+  });
+  const settle = (id, pr) => pr.then((r) => { if (r !== undefined) delete reviewDraft[id]; return r; });
   panel.querySelectorAll('.pubjob [data-act]').forEach((btn) => btn.addEventListener('click', () => {
     const card = btn.closest('.pubjob'), id = card.dataset.job, f = (k) => card.querySelector(`[data-f="${k}"]`);
     const a = btn.dataset.act;
     if (a === 'cancel' || a === 'retry') return jobApi(id, a);
     if (a === 'connect') return openSettings('youtube').catch((e) => toast(e.message, 'bad'));
-    if (a === 'reject') { if (confirm('ترفض النشر ده؟')) jobApi(id, 'reject'); return; }
+    if (a === 'reject') { if (confirm('ترفض النشر ده؟')) settle(id, jobApi(id, 'reject')); return; }
     if (a === 'approve') {
       const priv = f('privacy').value, kidsV = f('madeForKids').value;
       if (!kidsV) { toast('اختار جمهور الفيديو الأول', 'bad'); f('madeForKids').focus(); return; }
       if (priv === 'public' && !confirm('هيتنشر Public على القناة. متأكد؟')) return;
-      jobApi(id, 'approve', { metadata: { title: f('title').value, description: f('description').value, privacy: priv, madeForKids: kidsV }, ...(when(f('when')) ? { scheduledAt: when(f('when')) } : {}) });
+      settle(id, jobApi(id, 'approve', { metadata: { title: f('title').value, description: f('description').value, privacy: priv, madeForKids: kidsV }, ...(when(f('when')) ? { scheduledAt: when(f('when')) } : {}) }));
     }
   }));
   // channel choice (saved on the project: used by the publish button and by review/auto after a render)
+  // async results belong to this panel only: another project may be open by the time they arrive
+  const owns = (el) => el?.isConnected && current?.id === p.id;
+  const chBox = $('#pubChannels'), btnNow = $('#btnPublish');
   loadYt().then((y) => {
-    const box = $('#pubChannels');
-    if (!box) return;
+    const box = chBox;
+    if (!owns(box)) return;
     const chans = y.channels || [];
     if (!chans.length) { box.innerHTML = 'مفيش قناة مربوطة — <button type="button" class="small" id="pubLinkCh">اربط قناة</button> (لو نشرت دلوقتي المهمة هتستنى لحد ما تربط)'; $('#pubLinkCh')?.addEventListener('click', () => openSettings('youtube').catch((e) => toast(e.message, 'bad'))); return; }
     const sel = projectChannels(p, chans);
@@ -664,8 +678,8 @@ function bindPublishPanel(p) {
       const others = (p.publishing?.targets || []).filter((x) => x.platform !== 'youtube').map((x) => (x.accountId ? `${x.platform}:${x.accountId}` : x.platform));
       act(() => api('/api/projects/' + p.id + '/options', { method: 'PUT', body: JSON.stringify({ publishTargets: [...others, ...ids.map((id) => `youtube:${id}`)] }) }));
     }));
-    const btn = $('#btnPublish');
-    if (btn && chans.length > 1) btn.textContent = `${btn.dataset.again === '1' ? 'انشر نسخة تانية' : '⬆ انشر'} على ${sel.size} ${sel.size === 1 ? 'قناة' : 'قنوات'}`;
+    const btn = btnNow;
+    if (owns(btn) && chans.length > 1) btn.textContent = `${btn.dataset.again === '1' ? 'انشر نسخة تانية' : '⬆ انشر'} على ${sel.size} ${sel.size === 1 ? 'قناة' : 'قنوات'}`;
   });
   const btn = $('#btnPublish');
   if (!btn) return;
@@ -676,14 +690,15 @@ function bindPublishPanel(p) {
     if (draft[id] != null) el.value = draft[id];
     el.addEventListener('change', () => { draft[id] = el.value; });
   }
+  const privEl = $('#pubPrivacy'), kidsEl = $('#pubKids');
   api('/api/settings').then((st) => {
-    if ($('#pubPrivacy') && draft.pubPrivacy == null) $('#pubPrivacy').value = st.youtube?.privacy || 'private';
-    if ($('#pubKids') && draft.pubKids == null && st.youtube?.madeForKids) $('#pubKids').value = st.youtube.madeForKids;
+    if (owns(privEl) && draft.pubPrivacy == null) privEl.value = st.youtube?.privacy || 'private';
+    if (owns(kidsEl) && draft.pubKids == null && st.youtube?.madeForKids) kidsEl.value = st.youtube.madeForKids;
   }).catch(() => {});
   btn.addEventListener('click', () => {
     const priv = $('#pubPrivacy').value, kidsV = $('#pubKids').value;
     if (!kidsV) { toast('اختار جمهور الفيديو: موجّه للأطفال ولا لأ', 'bad'); $('#pubKids').focus(); return; }
-    const channels = [...document.querySelectorAll('#pubChannels input:checked')].map((x) => x.value);
+    const channels = [...panel.querySelectorAll('#pubChannels input:checked')].map((x) => x.value);
     if (priv === 'public' && !confirm(`هيتنشر Public على ${channels.length > 1 ? `${channels.length} قنوات` : 'قناتك'}. متأكد؟`)) return;
     delete draft.pubWhen;
     act(() => api('/api/projects/' + p.id + '/publish', { method: 'POST', body: JSON.stringify({ privacy: priv, channels, metadata: { youtube: { madeForKids: kidsV } }, scheduledAt: when($('#pubWhen')), allowDuplicate: btn.dataset.again === '1' }) }));
