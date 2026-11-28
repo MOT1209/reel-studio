@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>Reel Studio — thumbnail</title>
+<link rel="icon" href="data:,">
+<style>
+  /* One 1280×720 YouTube thumbnail. server/thumbnail.mjs screenshots it; the colors and the font come from the
+     project (thumb-data). Variants: frame (still + gradient), bold (solid color + framed still), split. */
+  :root { --bg: #0C1014; --card: #161C22; --text: #F4F3EE; --sec: #9AA5AE; --accent: #27B8C7; --on-accent: #06262A; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1280px; height: 720px; overflow: hidden; background: var(--bg); }
+  body { font-family: ThumbFont, system-ui, sans-serif; color: var(--text); }
+  .t { position: relative; width: 1280px; height: 720px; overflow: hidden; }
+  .still { position: absolute; object-fit: cover; display: block; }
+  .title { position: absolute; margin: 0; font-weight: var(--w, 800); line-height: 1.18; letter-spacing: 0;
+    overflow-wrap: normal; word-break: keep-all; text-wrap: balance; }
+  .hi { color: var(--accent); }
+  .tag { position: absolute; top: 40px; right: 48px; padding: 8px 22px; border-radius: 999px; font-size: 30px; font-weight: 700;
+    background: var(--accent); color: var(--on-accent); }
+
+  /* frame: the still fills the picture, the title sits on a gradient on the right (the reading start in RTL) */
+  .v-frame .still { inset: 0; width: 100%; height: 100%; }
+  .v-frame .shade { position: absolute; inset: 0;
+    background: linear-gradient(to left, var(--bg) 0%, color-mix(in srgb, var(--bg) 88%, transparent) 42%, color-mix(in srgb, var(--bg) 20%, transparent) 78%, transparent 100%); }
+  .v-frame .title { right: 56px; top: 120px; width: 640px; height: 480px; display: flex; align-items: center; color: #fff;
+    text-shadow: 0 4px 18px rgba(0,0,0,.45); }
+  .v-frame .bar { position: absolute; right: 56px; bottom: 64px; width: 150px; height: 14px; border-radius: 8px; background: var(--accent); }
+
+  /* bold: the palette's background, a big title, the still as a tilted card on the left */
+  .v-bold { background: var(--bg);
+    background-image: radial-gradient(color-mix(in srgb, var(--text) 12%, transparent) 2px, transparent 2px); background-size: 34px 34px; }
+  .v-bold .card { position: absolute; left: 70px; top: 90px; width: 360px; height: 540px; border-radius: 34px; overflow: hidden;
+    transform: rotate(-4deg); border: 10px solid var(--accent); box-shadow: 0 24px 60px rgba(0,0,0,.45); background: var(--card); }
+  .v-bold .card .still { inset: 0; width: 100%; height: 100%; }
+  .v-bold .title { right: 60px; top: 110px; width: 700px; height: 500px; display: flex; align-items: center; }
+  .v-bold .title .hi { color: var(--on-accent); background: var(--accent); padding: 0 .16em; border-radius: .18em;
+    box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+
+  /* split: the still on the left, an accent panel with a slanted edge on the right */
+  .v-split .still { left: 0; top: 0; width: 640px; height: 720px; }
+  .v-split .panel { position: absolute; right: 0; top: 0; width: 760px; height: 720px; background: var(--accent);
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 16% 100%); }
+  .v-split .title { right: 56px; top: 90px; width: 560px; height: 540px; display: flex; align-items: center; color: var(--on-accent); }
+  .v-split .title .hi { color: var(--text); background: var(--bg); padding: 0 .16em; border-radius: .18em;
+    box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+  .v-split .tag { background: var(--bg); color: var(--text); }
+</style>
+</head>
+<body>
+<div id="t" class="t"></div>
+<script>
+(async () => {
+  try {
+    const q = new URLSearchParams(location.search);
+    const id = q.get('project'), variant = q.get('variant') || 'frame', frame = Math.max(1, Math.min(3, Number(q.get('frame')) || 1));
+    const r = await fetch(`/api/projects/${encodeURIComponent(id)}/thumb-data`);
+    if (!r.ok) throw new Error('thumb-data ' + r.status);
+    const D = await r.json();
+
+    // colors: the project's palette; text on the accent is black or white, whichever reads better
+    const hex = /^#[0-9a-f]{6}$/i, root = document.documentElement.style;
+    for (const k of ['bg', 'card', 'text', 'sec', 'accent']) if (hex.test(D.colors?.[k] || '')) root.setProperty('--' + k, D.colors[k]);
+    const lum = (h) => { const n = parseInt(h.slice(1), 16), c = [n >> 16, (n >> 8) & 255, n & 255].map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+    const acc = hex.test(D.colors?.accent || '') ? D.colors.accent : '#27B8C7';
+    root.setProperty('--on-accent', lum(acc) > 0.3 ? '#0B0F12' : '#FFFFFF');
+    root.setProperty('--w', String(Math.max(700, Number(D.weight) || 800)));
+
+    // the project's title font (Chromium shapes the Arabic); the heaviest face it has
+    const faces = (D.font?.faces || []).map((f) => new FontFace('ThumbFont', `url(${f.url})`, { weight: String(f.weight || 400) }));
+    for (const f of faces) { try { await f.load(); document.fonts.add(f); } catch {} }
+    await document.fonts.ready;
+
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const title = (D.runs || []).map((x) => (x.hi ? `<span class="hi">${esc(x.text)}</span>` : esc(x.text))).join('');
+    const still = `<img class="still" alt="" src="${esc(D.frames[frame - 1])}">`;
+    const tag = D.seriesTag ? `<div class="tag">${esc(D.seriesTag)}</div>` : '';
+    const T = document.getElementById('t');
+    T.className = 't v-' + variant;
+    T.innerHTML = variant === 'bold' ? `<div class="card">${still}</div><h1 class="title"><span>${title}</span></h1>${tag}`
+      : variant === 'split' ? `${still}<div class="panel"></div><h1 class="title"><span>${title}</span></h1>${tag}`
+      : `${still}<div class="shade"></div><h1 class="title"><span>${title}</span></h1><div class="bar"></div>${tag}`;
+
+    await Promise.all([...T.querySelectorAll('img')].map((im) => (im.complete ? im.decode().catch(() => {}) : new Promise((ok) => { im.onload = ok; im.onerror = ok; }))));
+
+    // the largest size at which the title fits its box (no clipped word, at most 4 lines)
+    const box = T.querySelector('.title'), inner = box.firstElementChild;
+    let size = 150;
+    for (; size > 40; size -= 4) {
+      box.style.fontSize = size + 'px';
+      const lines = Math.round(inner.getBoundingClientRect().height / (size * 1.18));
+      if (inner.scrollWidth <= box.clientWidth + 1 && inner.getBoundingClientRect().height <= box.clientHeight && lines <= 4) break;
+    }
+    window.__size = size;
+    window.__ready = true;
+  } catch (e) { window.__error = e.message || String(e); }
+})();
+</script>
+</body>
+</html>

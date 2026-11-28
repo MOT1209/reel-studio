@@ -87,7 +87,7 @@ function sse(req, res, id) {
   req.on('close', () => { clearInterval(hb); P.bus(id).off('event', onEvent); });
 }
 
-const FILE_RE = /^(voice\.mp3|video\.mp4|contact\.jpg|mix\.m4a|upload\.(mp3|wav|m4a|aac|ogg|opus|flac|webm|mp4))$/;
+const FILE_RE = /^(voice\.mp3|video\.mp4|contact\.jpg|thumb-[1-3]\.jpg|thumb-frame-[1-3]\.jpg|mix\.m4a|upload\.(mp3|wav|m4a|aac|ogg|opus|flac|webm|mp4))$/;
 
 async function route(req, res) {
   const url = new URL(req.url, `http://${req.headers.host}`);
@@ -290,6 +290,18 @@ async function route(req, res) {
         if (typeof body.publish === 'boolean') P.setPublishOption(id, body.publish);
         return json(res, 200, P.publicProject(p));
       }
+      // thumbnails: what thumb.html draws, (re)generate with an optional text, pick one
+      if (b === 'thumb-data' && m === 'GET') return json(res, 200, P.thumbData(p));
+      if (b === 'thumbnails' && m === 'POST') {
+        const body = await readJson(req);
+        const text = typeof body.text === 'string' ? body.text : undefined;
+        let early = null;
+        P.generateThumbnails(id, { text }).catch((e) => { early = e; });
+        await new Promise((r) => setImmediate(r)); // "not rendered yet" rejects at once
+        if (early) throw early;
+        return json(res, 202, P.publicProject(p));
+      }
+      if (b === 'thumbnail' && m === 'PUT') return json(res, 200, await P.chooseThumbnail(id, (await readJson(req)).choice));
       if (b === 'render-data' && m === 'GET') return json(res, 200, P.renderData(p, { chapter: url.searchParams.get('chapter') || null }));
       if (b === 'edit' && m === 'PUT') return json(res, 200, await P.saveEdit(id, await readJson(req)));
       if (b === 'clips' && stage && action && m === 'GET') {

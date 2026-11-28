@@ -190,3 +190,27 @@ export async function uploadVideo(file, meta, { privacy = 'private', signal, onP
     }
   } finally { fs.closeSync(fd); }
 }
+
+/**
+ * Sets a video's custom thumbnail (JPEG, ≤ 2 MB). YouTube allows custom thumbnails only on channels that verified a
+ * phone number; its refusal is turned into a message that says so.
+ */
+export async function setThumbnail(videoId, file, { signal } = {}) {
+  const body = fs.readFileSync(file);
+  if (body.length > 2 * 1024 * 1024) throw new Error('الصورة أكبر من 2 MB (حد يوتيوب)');
+  let token = await accessToken();
+  const send = () => fetch(`${URLS().upload}/thumbnails/set?videoId=${encodeURIComponent(videoId)}&uploadType=media`, {
+    method: 'POST', signal,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/jpeg', 'Content-Length': String(body.length) },
+    body,
+  });
+  let res = await send();
+  if (res.status === 401) { token = await accessToken({ force: true }); res = await send(); }
+  if (res.ok) return true;
+  const j = await res.json().catch(() => ({}));
+  const reason = j.error?.errors?.[0]?.reason;
+  if (res.status === 403 && /forbidden|insufficientPermissions/i.test(reason || '')) {
+    throw new Error('يوتيوب رفض الصورة المصغّرة — القناة لازم تكون موثّقة برقم تليفون (youtube.com/verify)');
+  }
+  throw new Error(`YouTube thumbnail: ${j.error?.message || res.status}`);
+}

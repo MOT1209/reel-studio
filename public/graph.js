@@ -20,8 +20,10 @@ const COL = 316;          // default column step (right → left)
 const PORT_Y = 25;        // ports sit on the header line
 
 export const STAGE_LABEL = { script: 'السكريبت', voice: 'الصوت', timing: 'التوقيت', storyboard: 'الستوري بورد', render: 'الرندر', editor: 'المحرر', publish: 'يوتيوب' };
-const NODE_LABEL = { ...STAGE_LABEL, render: 'الفيديو', publish: 'النشر · يوتيوب', timing: 'توقيت الكلام' };
-const SUB = { script: 'LLM', voice: 'ElevenLabs', timing: 'Deepgram', storyboard: 'قوالب + مراجعة', render: 'Chrome + FFmpeg', editor: 'يدوي', publish: 'YouTube' };
+const NODE_LABEL = { ...STAGE_LABEL, render: 'الفيديو', publish: 'النشر · يوتيوب', timing: 'توقيت الكلام', thumb: 'الصورة المصغّرة' };
+const SUB = { script: 'LLM', voice: 'ElevenLabs', timing: 'Deepgram', storyboard: 'قوالب + مراجعة', render: 'Chrome + FFmpeg', editor: 'يدوي', publish: 'YouTube', thumb: '1280×720 · 3 تصميمات' };
+/** the three thumbnail designs (server/thumbnail.mjs VARIANTS) */
+export const VARIANT_LABEL = { frame: 'لقطة من الفيديو', bold: 'خلفية بلون السلسلة', split: 'نصين' };
 const STATUS = { idle: 'مستني', running: 'شغال…', review: 'مراجعة', done: 'تمام', error: 'خطأ', ready: 'جاهز', off: 'مقفول' };
 const STAGES = ['script', 'voice', 'timing', 'storyboard', 'render'];
 
@@ -33,6 +35,7 @@ const ICONS = {
   chapters: '<path d="M4 7h16M4 12h16M4 17h10"/>',
   render: '<rect x="3" y="5" width="14" height="14" rx="2"/><path d="M17 9l4-2v10l-4-2z"/>',
   editor: '<path d="M4 8h16M4 16h16"/><circle cx="9" cy="8" r="2"/><circle cx="15" cy="16" r="2"/>',
+  thumb: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 16l-5-5-8 8"/>',
   publish: '<rect x="2.5" y="5.5" width="19" height="13" rx="4"/><path d="M10 9.5v5l4.5-2.5z" fill="currentColor"/>',
   pointer: '<path d="M5 3l14 7-6 2-2 6z"/>',
   hand: '<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11M11 10V4.5a1.5 1.5 0 0 1 3 0V11M14 10.5V6a1.5 1.5 0 0 1 3 0v8a6 6 0 0 1-6 6h-.5a6 6 0 0 1-4.7-2.3L3.6 14.6a1.5 1.5 0 0 1 2.3-1.9L8 15"/>',
@@ -78,7 +81,7 @@ function loadServices() {
 /** the settings dialog may have just linked YouTube or saved a key: re-read on the next mount */
 export function refreshServices() { SERVICES = null; }
 
-export function mountGraph(host, p, { selected = null, onSelect = () => {}, onOpen = onSelect, onApproval = () => {}, onPublishAuto = () => {}, onConnect = () => {} } = {}) {
+export function mountGraph(host, p, { selected = null, onSelect = () => {}, onOpen = onSelect, onApproval = () => {}, onPublishAuto = () => {}, onConnect = () => {}, onThumb = () => {} } = {}) {
   let model = build(p);
   let proj = p, sel = selected;
   const pid = p.id || 'project';
@@ -260,6 +263,8 @@ export function mountGraph(host, p, { selected = null, onSelect = () => {}, onOp
     const open = e.target.closest('[data-open]');
     if (open) { onOpen(open.dataset.open); return; }
     if (e.target.closest('[data-gconnect]')) { onConnect(); return; }
+    const th = e.target.closest('[data-gthumb]');
+    if (th) { onThumb(Number(th.dataset.gthumb)); return; }
     const pv = e.target.closest('[data-gpreview]');
     if (pv) { previewOn = true; paintNode(model.nodes.find((n) => n.key === 'storyboard')); placeAll(); drawEdges(); host.querySelector('.gpv iframe')?.focus(); return; }
     if (e.target.closest(CONTROLS)) return;
@@ -385,6 +390,11 @@ function build(p) {
   if (chapters) chain.push(add(chapters));
   const render = add({ key: 'render', stage: 'render', w: W, status: st('render'), label: NODE_LABEL.render, meta: meta.render, auto: true });
   chain.push(render);
+  // the thumbnails are made from the finished video, between it and publishing
+  const ts = p.thumbnails?.status;
+  const thumbOpt = ts === 'done' ? p.thumbnails.options?.[p.thumbnails.chosen ?? 0] : null;
+  chain.push(add({ key: 'thumb', stage: null, w: W, status: ts === 'done' ? 'done' : ts === 'running' ? 'running' : ts === 'error' ? 'error' : 'idle', label: NODE_LABEL.thumb,
+    meta: thumbOpt ? `مختار: ${VARIANT_LABEL[thumbOpt.variant] || thumbOpt.variant}` : ts === 'running' ? 'بيتعمل…' : ts === 'error' ? 'فشل' : 'بعد الرندر' }));
   const pub = p.publish?.status || 'idle';
   const pubStatus = pub === 'done' ? 'done' : pub === 'running' ? 'running' : pub === 'error' ? 'error' : 'idle';
   // publishing is the tail of the flow; it has no stage of its own (its controls live in the render panel)
@@ -394,7 +404,7 @@ function build(p) {
   const editor = add({ key: 'editor', stage: 'editor', w: W_ED, status: editorReady ? 'ready' : 'off', label: STAGE_LABEL.editor, meta: editorReady ? 'جاهز للتعديل' : 'بعد الستوري بورد' });
 
   // default layout (RTL: the first stage is the rightmost card), staggered like a hand-placed canvas
-  const STAGGER = { script: 40, voice: 190, timing: 40, storyboard: 120, chapters: 40, render: 300, publish: 40 };
+  const STAGGER = { script: 40, voice: 190, timing: 40, storyboard: 120, chapters: 40, render: 300, thumb: 60, publish: 300 };
   chain.forEach((n, i) => { n.def = { x: (chain.length - 1 - i) * COL, y: STAGGER[n.key] ?? 40 }; });
   editor.def = { x: render.def.x + (W - W_ED) / 2, y: render.def.y + 250 };
   editor.under = 'render';
@@ -452,7 +462,7 @@ function nodeHtml(n, p, selected) {
   const icon = n.key === 'chapters' ? 'chapters' : n.key;
   const sw = n.auto ? `<label class="gauto" title="${n.key === 'publish' ? 'انشر لوحده لما الرندر يخلص' : 'Auto: المرحلة تكمّل لوحدها — اقفله عشان تستنى موافقتك'}">
       <input type="checkbox" role="switch" data-auto="${n.key === 'publish' ? 'publish' : n.stage}" ${autoOn(n, p) ? 'checked' : ''} aria-label="تشغيل تلقائي — ${esc(n.label)}"><span class="gsw" aria-hidden="true"></span>Auto</label>` : '';
-  const openTo = n.key === 'publish' ? 'render' : n.stage;
+  const openTo = n.key === 'publish' || n.key === 'thumb' ? 'render' : n.stage;
   const open = openTo ? `<button type="button" class="gopen" data-open="${openTo}" aria-label="افتح ${esc(n.label)}">${svg('open', 13)} فتح</button>` : '';
   // nodes with a stage are focusable groups (not buttons: they contain the Auto switch and the open button)
   const body = bodyHtml(n, p, {});
@@ -521,6 +531,15 @@ function bodyHtml(n, p, { svc = null, previewOn = false } = {}) {
           <div class="gsmall" dir="ltr">${p.render.width || 1080}×${p.render.height || 1920} · ${p.render.fps || 30} fps${engine ? ` · ${engine}` : ''}</div>`;
       }
       return n.status === 'running' ? `${prog}<p class="gempty">بيرندر…</p>` : empty('الفيديو النهائي هيظهر هنا.');
+    }
+    case 'thumb': {
+      const t = p.thumbnails;
+      if (t?.status === 'running') return '<p class="gempty">بيعمل 3 تصميمات من الفيديو…</p>';
+      if (t?.status === 'error') return `<p class="gerr">${esc(t.error || 'فشل')}</p>`;
+      if (t?.status !== 'done' || !t.options?.length) return empty(p.render ? 'التصميمات بتتعمل لوحدها بعد الرندر.' : 'بتتعمل لوحدها بعد الرندر.');
+      const k = t.chosen ?? 0, url = (o) => `/api/projects/${encodeURIComponent(p.id)}/files/${o.file}?v=${encodeURIComponent(t.at || '')}`;
+      return `<img class="gthumb-big" src="${url(t.options[k])}" alt="الصورة المصغّرة المختارة: ${esc(VARIANT_LABEL[t.options[k].variant] || '')}">
+        <div class="gthumbs" role="group" aria-label="اختار تصميم">${t.options.map((o, i) => `<button type="button" class="gthumb${i === k ? ' on' : ''}" data-gthumb="${i}" aria-pressed="${i === k}" aria-label="${esc(VARIANT_LABEL[o.variant] || o.variant)}" title="${esc(VARIANT_LABEL[o.variant] || o.variant)}"><img src="${url(o)}" alt=""></button>`).join('')}</div>`;
     }
     case 'publish': {
       const pb = p.publish || {};

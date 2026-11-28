@@ -12,7 +12,8 @@ import { makeStages } from './stage-run.mjs';
 import { assertStoryboard } from './scene-schema.mjs';
 import { iconsFor } from './icons.mjs';
 import { redact, log as slog } from './logger.mjs';
-import { uploadVideo, videoMetadata, youtubeStatus } from './youtube.mjs';
+import { uploadVideo, setThumbnail, videoMetadata, youtubeStatus } from './youtube.mjs';
+import { thumbText, titleRuns, cutStills, drawThumbnails, VARIANTS } from './thumbnail.mjs';
 import { effectiveEdit, cleanEdit, layoutFor } from './edit.mjs';
 import { facesFor, typographyFor } from './fonts.mjs';
 import { getAsset } from './assets.mjs';
@@ -123,6 +124,7 @@ export async function deleteProject(id) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
   await cancel(id);
+  await thumbing.get(id)?.catch(() => {});
   cache.delete(id);
   fs.rmSync(projectDir(id), { recursive: true, force: true });
 }
@@ -219,6 +221,8 @@ export function runPipeline(id) {
       running.delete(id);
       save(p);
     }
+    // a finished render gets its thumbnails before an automatic publish picks one up
+    if (p.stages.render.status === 'done' && !thumbsFresh(p)) await generateThumbnails(id).catch(() => {});
     if (p.stages.render.status === 'done' && p.options?.publish && !p.publish?.videoId && p.publish?.status !== 'running' && youtubeStatus().linked) {
       publishProject(id).catch(() => {});
     }
@@ -508,6 +512,7 @@ export async function publishProject(id, { privacy } = {}) {
   let finish; publishDone.set(id, new Promise((r) => { finish = r; }));
   p.publish = { ...(p.publish || {}), status: 'running', error: null, progress: 0, log: p.publish?.log || [] };
   const meta = videoMetadata(p);
+  if (!thumbsFresh(p)) await generateThumbnails(id).catch((e) => plog(p, `⚠ الصورة المصغّرة ما اتعملتش: ${e.message}`));
   plog(p, `▶ رفع على قناة «${st.channel?.title || '?'}» (${priv}) — "${meta.title}"`);
   save(p);
   let last = 0;
@@ -521,6 +526,7 @@ export async function publishProject(id, { privacy } = {}) {
     });
     Object.assign(p.publish, { status: 'done', videoId: r.videoId, url: r.url, privacy: r.privacy, channel: st.channel, at: new Date().toISOString() });
     plog(p, `✔ اتنشر: ${r.url} (${r.privacy})`);
+    await applyThumbnail(p, { signal: ctl.signal });
     notifyProject(p, 'project.published', { videoId: r.videoId, url: r.url, privacy: r.privacy, channel: st.channel?.title || null });
   } catch (e) {
     const cancelled = ctl.signal.aborted;
@@ -535,6 +541,83 @@ export async function publishProject(id, { privacy } = {}) {
   }
   return p.publish;
 }
+// ---- thumbnails ------------------------------------------------------------------
+const thumbing = new Map(); // id → promise of the running generation
+/** thumbnails exist and were made from the current render */
+function thumbsFresh(p) {
+  const t = p.thumbnails;
+  return !!(t?.status === 'done' && t.options?.length && p.render?.at && t.renderAt === p.render.at
+    && t.options.every((o) => fs.existsSync(path.join(projectDir(p.id), o.file))));
+}
+/** What thumb.html draws: text runs, the project's palette and title font, the stills. */
+export function thumbData(p) {
+  const typo = typographyFor(p.edit);
+  const v = encodeURIComponent(p.thumbnails?.renderAt || p.render?.at || '');
+  return {
+    runs: titleRuns(thumbText(p)), seriesTag: getSettings().seriesTag || '',
+    colors: resolvePalette(), font: facesFor(typo.font), weight: typo.titleWeight || 700,
+    frames: [1, 2, 3].map((n) => `/api/projects/${encodeURIComponent(p.id)}/files/thumb-frame-${n}.jpg?v=${v}`),
+  };
+}
+/** Makes the three designs from the rendered video. A second call while one runs joins it. */
+export function generateThumbnails(id, { text } = {}) {
+  const p = getProject(id);
+  if (!p) return Promise.reject(httpError(404, 'project not found'));
+  const video = path.join(projectDir(id), 'video.mp4');
+  if (p.stages.render.status !== 'done' || !p.render || !fs.existsSync(video)) return Promise.reject(httpError(409, 'الصورة المصغّرة بتتعمل من الفيديو — استنى الرندر يخلص'));
+  if (thumbing.has(id)) return thumbing.get(id);
+  const job = (async () => {
+    const prev = p.thumbnails || {};
+    p.thumbnails = { ...prev, text: thumbText(p, text), status: 'running', error: null };
+    save(p);
+    try {
+      const renderAt = p.render.at || null;
+      await cutStills(video, projectDir(id), { duration: p.render.duration, width: p.render.width, height: p.render.height });
+      p.thumbnails.renderAt = renderAt; // thumbData() versions the still URLs with it
+      const stamp = Date.now();
+      const options = await drawThumbnails(projectDir(id), (variant, i) => `http://127.0.0.1:${serverPort}/thumb.html?project=${encodeURIComponent(id)}&variant=${variant}&frame=${i + 1}&t=${stamp}`);
+      const chosen = Number.isInteger(prev.chosen) && prev.chosen < options.length ? prev.chosen : 0;
+      Object.assign(p.thumbnails, { status: 'done', options, chosen, renderAt, at: new Date().toISOString() });
+      log(p, 'render', `🖼 ${options.length} صور مصغّرة جاهزة (${options.map((o) => o.variant).join(' · ')})`);
+      save(p);
+      return p.thumbnails;
+    } catch (e) {
+      Object.assign(p.thumbnails, { status: 'error', error: e.message });
+      log(p, 'render', `✖ الصورة المصغّرة: ${e.message}`);
+      save(p);
+      throw e;
+    } finally { thumbing.delete(id); }
+  })();
+  thumbing.set(id, job);
+  return job;
+}
+/** Picks one of the designs; on a video already on YouTube the new choice replaces its thumbnail there too. */
+export async function chooseThumbnail(id, n) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  const k = Number(n);
+  if (p.thumbnails?.status !== 'done' || !Number.isInteger(k) || k < 0 || k >= (p.thumbnails.options?.length || 0)) throw httpError(400, 'اختيار صورة مش موجود');
+  p.thumbnails.chosen = k;
+  save(p);
+  if (p.publish?.status === 'done' && p.publish.videoId && youtubeStatus().linked) await applyThumbnail(p);
+  return publicProject(p);
+}
+/** Sets the chosen design on the uploaded video. A refusal is logged, never fails the publish. */
+async function applyThumbnail(p, { signal } = {}) {
+  const t = p.thumbnails, opt = t?.status === 'done' ? t.options?.[t.chosen ?? 0] : null;
+  const file = opt && path.join(projectDir(p.id), opt.file);
+  if (!file || !fs.existsSync(file) || !p.publish?.videoId) return;
+  try {
+    await setThumbnail(p.publish.videoId, file, { signal });
+    p.publish.thumbnail = { file: opt.file, at: new Date().toISOString() };
+    plog(p, `🖼 الصورة المصغّرة اترفعت (${opt.variant})`);
+  } catch (e) {
+    p.publish.thumbnail = { error: e.message };
+    plog(p, `⚠ الصورة المصغّرة ما اترفعتش: ${e.message}`);
+  }
+  save(p);
+}
+
 export function setPublishOption(id, on) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');

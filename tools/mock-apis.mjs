@@ -302,6 +302,16 @@ async function youtubeMock(req, res, url) {
     yt.last = { meta: s.meta, bytes: have, chunks: s.got.length, mp4: Buffer.concat(s.got).subarray(4, 8).toString() };
     return json(res, 200, { id: 'mockVid' + sm[1], status: { privacyStatus: s.meta.status.privacyStatus }, snippet: s.meta.snippet });
   }
+  if (p === '/yt/upload/thumbnails/set' && req.method === 'POST') {
+    if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
+    const body = await readBody(req);
+    if (yt.thumbForbidden) return json(res, 403, { error: { message: 'The authenticated user doesnt have permissions to upload and set custom video thumbnails.', errors: [{ reason: 'forbidden' }] } });
+    // a JPEG starts with FF D8; YouTube refuses anything over 2 MB
+    if (body.length > 2 * 1024 * 1024 || body[0] !== 0xff || body[1] !== 0xd8) return json(res, 400, { error: { message: 'bad image' } });
+    yt.thumb = { videoId: url.searchParams.get('videoId'), bytes: body.length, type: req.headers['content-type'] };
+    return json(res, 200, { kind: 'youtube#thumbnailSetResponse', items: [{ default: { url: 'https://i.ytimg.com/mock.jpg' } }] });
+  }
+  if (p === '/yt/_thumb') return json(res, 200, yt.thumb || null);
   if (p === '/yt/_last') return json(res, 200, yt.last);
   return json(res, 404, { error: 'mock yt: ' + p });
 }
