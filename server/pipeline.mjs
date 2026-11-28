@@ -619,7 +619,8 @@ export async function chooseThumbnail(id, n) {
   save(p);
   if (p.publish?.status === 'done' && p.publish.videoId && youtubeStatus().linked) {
     // one upload at a time per project, each reading the choice when it starts: the last choice is the one on YouTube
-    const upload = (thumbUploads.get(id) || Promise.resolve()).then(() => applyThumbnail(p));
+    // a regeneration started meanwhile would make applyThumbnail skip (designs not "done"): wait for it first
+    const upload = (thumbUploads.get(id) || Promise.resolve()).then(() => thumbing.get(id)?.catch(() => {})).then(() => applyThumbnail(p));
     const tail = upload.catch(() => {});
     thumbUploads.set(id, tail);
     tail.then(() => { if (thumbUploads.get(id) === tail) thumbUploads.delete(id); });

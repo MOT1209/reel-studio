@@ -406,8 +406,9 @@ function renderStagePanel() {
   // what the user typed survives a re-render (a state event while they type re-renders on blur) until it is sent
   $('#thumbText')?.addEventListener('input', (e) => thumbDraft.set(p.id, e.target.value));
   $('#btnThumbs')?.addEventListener('click', async () => {
-    const r = await act(() => api(`/api/projects/${p.id}/thumbnails`, { method: 'POST', body: JSON.stringify({ text: $('#thumbText').value }) }));
-    if (r !== undefined) thumbDraft.delete(p.id);
+    const sent = $('#thumbText').value;
+    const r = await act(() => api(`/api/projects/${p.id}/thumbnails`, { method: 'POST', body: JSON.stringify({ text: sent }) }));
+    if (r !== undefined && thumbDraft.get(p.id) === sent) thumbDraft.delete(p.id); // keep what was typed after sending
   });
   document.querySelectorAll('[data-thumb]').forEach((b) => b.addEventListener('click', () => chooseThumb(Number(b.dataset.thumb))));
   $('#btnPublish')?.addEventListener('click', async () => {
