@@ -15,6 +15,10 @@ const URLS = () => ({
   upload: process.env.YT_UPLOAD_URL || 'https://www.googleapis.com/upload/youtube/v3',
 });
 const SCOPES = ['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly'];
+// adding a video to a playlist (playlistItems.insert) needs the wider "manage your YouTube account" scope; it is asked
+// for only when the user wants playlists (a Playlist ID in the settings, or the link started with ?playlists=1)
+const PLAYLIST_SCOPE = 'https://www.googleapis.com/auth/youtube';
+const canPlaylist = (scope) => String(scope || '').split(/\s+/).some((x) => x === PLAYLIST_SCOPE || x === 'https://www.googleapis.com/auth/youtube.force-ssl');
 const TOKEN_FILE = path.join(DATA_DIR, 'youtube-token.json');
 const pending = new Map(); // state → { verifier, redirectUri, at }
 
@@ -70,13 +74,13 @@ function creds() {
 export function youtubeStatus() {
   const store = readStore();
   const { clientId, clientSecret } = getSettings().youtube;
-  const channels = Object.entries(store.accounts).map(([id, t]) => ({ ...channelOf(id, t), default: id === store.default }));
+  const channels = Object.entries(store.accounts).map(([id, t]) => ({ ...channelOf(id, t), default: id === store.default, playlists: canPlaylist(t.scope) }));
   const def = channels.find((c) => c.default) || null;
   return { configured: !!(clientId && clientSecret), linked: channels.length > 0, channel: def ? { id: def.id, title: def.title, thumbnail: def.thumbnail } : null, channels };
 }
 
 /** Step 1: URL of Google's consent screen. redirectUri must be this server's /oauth/youtube/callback. */
-export function startAuth(redirectUri) {
+export function startAuth(redirectUri, { playlists = false } = {}) {
   const { clientId } = creds();
   for (const [k, v] of pending) if (Date.now() - v.at > 15 * 60e3) pending.delete(k);
   const state = b64url(crypto.randomBytes(18));
@@ -84,7 +88,7 @@ export function startAuth(redirectUri) {
   pending.set(state, { verifier, redirectUri, at: Date.now() });
   const q = new URLSearchParams({
     // select_account: linking "another channel" lets the user pick another Google account or brand account
-    client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: SCOPES.join(' '),
+    client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: [...SCOPES, ...(playlists || getSettings().youtube.playlistId ? [PLAYLIST_SCOPE] : [])].join(' '),
     access_type: 'offline', prompt: 'consent select_account', include_granted_scopes: 'true', state,
     code_challenge: b64url(crypto.createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256',
   });
@@ -147,14 +151,18 @@ async function accessToken({ force = false, channelId = null } = {}) {
   if (!res.ok) {
     // revoked or expired consent: only this channel is unlinked; the queue waits for it to be linked again
     if (j.error === 'invalid_grant') {
-      const s2 = readStore(); delete s2.accounts[acc.id]; writeStore(s2);
+      // only if the channel still holds the grant this request used: a relink meanwhile must not be undone
+      const s2 = readStore();
+      if (s2.accounts[acc.id]?.refresh_token !== t.refresh_token) return accessToken({ force: false, channelId: acc.id });
+      delete s2.accounts[acc.id]; writeStore(s2);
       throw Object.assign(new Error(`صلاحية الربط بقناة «${channelOf(acc.id, t).title}» انتهت أو اتسحبت — اربط القناة تاني`), { code: 'auth' });
     }
     throw Object.assign(new Error(`token refresh failed: ${j.error_description || j.error || res.status}`), { code: res.status >= 500 ? 'server' : 'auth', retryable: res.status >= 500 });
   }
   addSecret(j.access_token);
   const s2 = readStore();
-  if (s2.accounts[acc.id]) { s2.accounts[acc.id].access_token = j.access_token; s2.accounts[acc.id].expiry = Date.now() + (j.expires_in || 3600) * 1000 - 60e3; writeStore(s2); }
+  // a channel relinked while this refresh was in flight keeps its new tokens (this one belongs to the old grant)
+  if (s2.accounts[acc.id]?.refresh_token === t.refresh_token) { s2.accounts[acc.id].access_token = j.access_token; s2.accounts[acc.id].expiry = Date.now() + (j.expires_in || 3600) * 1000 - 60e3; writeStore(s2); }
   return j.access_token;
 }
 
@@ -163,13 +171,12 @@ export async function unlinkYoutube(channelId = null) {
   const store = readStore();
   const ids = channelId ? [channelId] : Object.keys(store.accounts);
   if (channelId && !store.accounts[channelId]) throw Object.assign(new Error('القناة دي مش مربوطة'), { status: 404 });
-  for (const id of ids) {
-    const rt = store.accounts[id]?.refresh_token;
-    delete store.accounts[id];
-    // the same grant can back two entries (re-linked under another id): revoke only when nothing else uses it
-    if (rt && !Object.values(store.accounts).some((t) => t.refresh_token === rt)) await fetch(`${URLS().revoke}?token=${encodeURIComponent(rt)}`, { method: 'POST' }).catch(() => {});
-  }
-  writeStore(store);
+  const grants = ids.map((id) => store.accounts[id]?.refresh_token).filter(Boolean);
+  for (const id of ids) delete store.accounts[id];
+  writeStore(store); // saved before any network wait, so a channel linked meanwhile is not overwritten
+  // the same grant can back two entries (re-linked under another id): revoke only when nothing else uses it
+  const still = new Set(Object.values(readStore().accounts).map((t) => t.refresh_token));
+  for (const rt of new Set(grants)) if (!still.has(rt)) await fetch(`${URLS().revoke}?token=${encodeURIComponent(rt)}`, { method: 'POST' }).catch(() => {});
 }
 
 /** The channel used when a publish does not name one. */
@@ -182,7 +189,14 @@ export function setDefaultChannel(channelId) {
 }
 
 // ---- metadata -----------------------------------------------------------------------
-const LIMITS = { title: 100, description: 5000 };
+const LIMITS = { title: 100, descriptionBytes: 5000 }; // YouTube counts the description in UTF-8 bytes (an Arabic letter = 2)
+/** The longest prefix of `s` that fits in `max` UTF-8 bytes, cut on a character boundary. */
+export function sliceBytes(s, max) {
+  if (Buffer.byteLength(s) <= max) return s;
+  let out = '', n = 0;
+  for (const ch of s) { const b = Buffer.byteLength(ch); if (n + b > max) break; out += ch; n += b; }
+  return out;
+}
 
 /**
  * Shorts eligibility from the video itself, not from the duration alone: up to 3 minutes AND square or vertical.
@@ -210,8 +224,8 @@ export function videoMetadata(p, o = {}) {
   const title = typeof o.title === 'string' && o.title.trim() ? o.title.trim() : addShorts ? `${auto.slice(0, LIMITS.title - 8)} #shorts` : auto.slice(0, LIMITS.title);
   const sources = (p.script?.sources || []).length ? `\n\nالمصادر:\n${p.script.sources.map((s) => '• ' + s).join('\n')}` : '';
   const credits = (r.credits || []).length ? `\n\n${r.credits.join('\n')}` : '';
-  const description = typeof o.description === 'string' ? o.description
-    : `${(p.script?.text || '').trim()}${sources}${credits}\n\n${tags.map((t) => '#' + t.replace(/\s+/g, '_')).join(' ')}`.slice(0, LIMITS.description);
+  const description = typeof o.description === 'string' ? o.description : sliceBytes(
+    `${(p.script?.text || '').trim()}${sources}${credits}\n\n${tags.map((t) => '#' + t.replace(/\s+/g, '_')).join(' ')}`, LIMITS.descriptionBytes);
   return {
     title, description, tags, categoryId: String(o.categoryId || yt.categoryId || '27'),
     language: typeof o.language === 'string' ? o.language : yt.language ?? 'ar',
@@ -239,6 +253,14 @@ async function errorFrom(res, where) {
   if (transientStatus(res.status)) return ytError(`${where}: YouTube مش متاح مؤقتًا (${res.status})`, { code: 'server', retryable: true, retryAfterMs: retryAfter(res), status: res.status });
   if (res.status === 400) return ytError(`${where}: YouTube رفض بيانات الفيديو — ${msg}`, { code: 'invalid_metadata', status: 400 });
   return ytError(`${where}: ${msg}`, { code: 'rejected', status: res.status });
+}
+/** A fetch that fails at the connection level (reset, DNS, timeout) becomes a retryable 'network' error; aborts stay aborts. */
+async function net(fn) {
+  try { return await fn(); }
+  catch (e) {
+    if (e?.name === 'AbortError' || e?.code) throw e;
+    throw ytError(`الاتصال بـ YouTube اتقطع (${e?.cause?.code || e?.message || 'network'})`, { code: 'network', retryable: true });
+  }
 }
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   const t = setTimeout(resolve, ms);
@@ -273,8 +295,8 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
       method: 'POST', signal,
       headers: authed({ 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': 'video/mp4', 'X-Upload-Content-Length': String(size) }), body,
     });
-    let res = await send();
-    if (res.status === 401) { token = await accessToken({ force: true, channelId }); res = await send(); } // revoked before expiry
+    let res = await net(send);
+    if (res.status === 401) { token = await accessToken({ force: true, channelId }); res = await net(send); } // revoked before expiry
     if (!res.ok) throw await errorFrom(res, 'YouTube upload init');
     const uri = res.headers.get('location');
     if (!uri) throw ytError('YouTube ما رجّعش رابط جلسة الرفع', { code: 'server', retryable: true });
@@ -288,14 +310,33 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
     if (!j.id) throw ytError('YouTube قال إن الرفع خلص بس ما رجّعش رقم الفيديو', { code: 'server', retryable: false });
     return j;
   };
-  /** Ask YouTube how many bytes it has: { offset } | { complete: body } | { expired: true }. */
-  async function probe(s) {
-    const res = await fetch(s.uri, { method: 'PUT', signal, headers: authed({ 'Content-Length': '0', 'Content-Range': `bytes */${size}` }) });
+  /** Ask YouTube how many bytes it has: { offset } | { complete: body } | { expired: true }. One token refresh at most. */
+  async function probe(s, authTry = 0) {
+    const res = await net(() => fetch(s.uri, { method: 'PUT', signal, headers: authed({ 'Content-Length': '0', 'Content-Range': `bytes */${size}` }) }));
     if (res.status === 308) { const r = res.headers.get('range'); return { offset: r ? Number(r.split('-')[1]) + 1 : 0 }; }
     if (res.ok) return { complete: await done(res) };
     if (res.status === 404 || res.status === 410) return { expired: true };
-    if (res.status === 401) { token = await accessToken({ force: true, channelId }); return probe(s); }
+    if (res.status === 401) {
+      if (authTry) throw ytError('YouTube رفض الصلاحية (401) — اربط القناة تاني', { code: 'auth', status: 401 });
+      token = await accessToken({ force: true, channelId });
+      return probe(s, 1);
+    }
     throw await errorFrom(res, 'YouTube upload status');
+  }
+  /** After a transient failure: wait (backoff), then ask YouTube where it is. Never sends bytes until a probe answered. */
+  let transient = 0;
+  async function recover(res) {
+    for (;;) {
+      if (++transient > TRANSIENT_MAX()) throw res ? await errorFrom(res, 'YouTube upload') : ytError('الاتصال بـ YouTube بيقطع — هنحاول تاني بعد شوية', { code: 'network', retryable: true });
+      const wait = Math.max(res ? retryAfter(res) : 0, BACKOFF_MS() * 2 ** (transient - 1));
+      log(`↻ ${res ? `YouTube رد ${res.status}` : 'الاتصال اتقطع'} — محاولة ${transient}/${TRANSIENT_MAX()} بعد ${Math.round(wait / 100) / 10} ث`);
+      await sleep(wait, signal);
+      try { return await probe(s); }
+      catch (e) {
+        if (isAbort(e, signal) || !e.retryable) throw e; // a real error from the probe
+        res = null; // the probe failed too (still offline / 5xx): wait longer and ask again
+      }
+    }
   }
 
   let s = session.get();
@@ -304,7 +345,8 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
     session.clear(); s = null;
   }
   let offset = 0, result = null;
-  if (s) {
+  if (s?.videoId) result = { id: s.videoId, status: { privacyStatus: s.privacy || privacy } }; // uploaded before a restart: never upload twice
+  else if (s) {
     const pr = await probe(s);
     if (pr.complete) result = pr.complete;
     else if (pr.expired) { log('↻ جلسة الرفع انتهت عند YouTube — هنبدأ جلسة جديدة'); session.clear(); s = null; }
@@ -316,7 +358,7 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
   const CHUNK = Math.max(1, Math.round((Number(process.env.YT_CHUNK_BYTES) || 8 * 1024 * 1024) / KB256)) * KB256;
   const fd = result ? null : fs.openSync(file, 'r');
   try {
-    let authRetries = 0, transient = 0, restarted = 0;
+    let authRetries = 0, restarted = 0;
     while (!result) {
       if (signal?.aborted) throw Object.assign(new Error('cancelled'), { name: 'AbortError' });
       const len = Math.min(CHUNK, size - offset);
@@ -353,36 +395,36 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
       }
       if (res && !transientStatus(res.status)) throw await errorFrom(res, 'YouTube upload');
       // transient: wait, then ask YouTube where we are instead of resending blindly
-      if (++transient > TRANSIENT_MAX()) throw res ? await errorFrom(res, 'YouTube upload') : ytError('الاتصال بـ YouTube بيقطع — هنحاول تاني بعد شوية', { code: 'network', retryable: true });
-      const wait = Math.max(res ? retryAfter(res) : 0, BACKOFF_MS() * 2 ** (transient - 1));
-      log(`↻ ${res ? `YouTube رد ${res.status}` : 'الاتصال اتقطع'} — محاولة ${transient}/${TRANSIENT_MAX()} بعد ${Math.round(wait / 100) / 10} ث`);
-      await sleep(wait, signal);
-      try {
-        const pr = await probe(s);
-        if (pr.complete) { result = pr.complete; break; }
-        if (pr.expired) { session.clear(); s = await startSession(); offset = 0; continue; }
-        offset = pr.offset; session.set({ ...s, offset }); onProgress(offset / size);
-      } catch (e) {
-        if (isAbort(e, signal) || !e.retryable && e.code) throw e; // a real error from the probe
-        // probe failed too (still offline): loop and try again
-      }
+      const pr = await recover(res);
+      if (pr.complete) { result = pr.complete; break; }
+      if (pr.expired) { session.clear(); s = await startSession(); offset = 0; continue; }
+      offset = pr.offset; session.set({ ...s, offset }); onProgress(offset / size);
     }
   } finally { if (fd !== null) fs.closeSync(fd); }
   onProgress(1);
-  session.clear();
   const videoId = result.id;
+  // the session stays, marked with the video id, until the queue has recorded "published" (then the queue drops it):
+  // a stop in between resumes here instead of uploading the video a second time
+  let done2 = { ...(s || {}), offset: size, videoId, privacy: result.status?.privacyStatus || privacy };
+  session.set(done2);
+  const mark = (k) => { done2 = { ...done2, [k]: true }; session.set(done2); };
   const warnings = [];
-  if (meta.playlistId) {
+  const chan = readStore().accounts[channelId || readStore().default];
+  if (meta.playlistId && !done2.playlistDone && !canPlaylist(chan?.scope)) {
+    warnings.push('الفيديو اتنشر بس ما اتضافش لقائمة التشغيل: القناة اتربطت من غير صلاحية قوائم التشغيل — اكتب Playlist ID في الإعدادات ← يوتيوب واربط القناة تاني');
+  } else if (meta.playlistId && !done2.playlistDone) {
     try {
       const res = await fetch(`${URLS().api}/playlistItems?part=snippet`, { method: 'POST', signal, headers: authed({ 'Content-Type': 'application/json' }), body: JSON.stringify({ snippet: { playlistId: meta.playlistId, resourceId: { kind: 'youtube#video', videoId } } }) });
       if (!res.ok) warnings.push(`الفيديو اتنشر بس ما اتضافش لقائمة التشغيل: ${(await errorFrom(res, 'playlist')).message}`);
+      else mark('playlistDone');
     } catch (e) { if (!isAbort(e, signal)) warnings.push(`الفيديو اتنشر بس ما اتضافش لقائمة التشغيل: ${e.message}`); }
   }
-  if (meta.thumbnailFile) {
+  if (meta.thumbnailFile && !done2.thumbDone) {
     try {
       const img = fs.readFileSync(meta.thumbnailFile);
       const res = await fetch(`${URLS().upload}/thumbnails/set?videoId=${encodeURIComponent(videoId)}`, { method: 'POST', signal, headers: authed({ 'Content-Type': /\.png$/i.test(meta.thumbnailFile) ? 'image/png' : 'image/jpeg', 'Content-Length': String(img.length) }), body: img });
       if (!res.ok) warnings.push(`الفيديو اتنشر بس الصورة المصغرة اترفضت (القنوات اللي مش متوثقة ما ينفعش ترفع صورة مصغرة): ${(await errorFrom(res, 'thumbnail')).message}`);
+      else mark('thumbDone');
     } catch (e) { if (!isAbort(e, signal)) warnings.push(`الفيديو اتنشر بس الصورة المصغرة ما اترفعتش: ${e.message}`); }
   }
   return { videoId, url: `https://youtu.be/${videoId}`, privacy: result.status?.privacyStatus || privacy, warnings };

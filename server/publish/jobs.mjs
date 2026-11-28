@@ -32,18 +32,53 @@ let jobs = null; // id → job
 const listeners = new Set();
 export const onJobChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
 
+/** A job record as written by this module (the minimum the queue relies on). */
+const validRecord = (j) => j && typeof j === 'object' && validJobId(j.id) && STATUSES.includes(j.status) && typeof j.projectId === 'string' && typeof j.platform === 'string'
+  && Array.isArray(j.history) && Array.isArray(j.log);
+
 function load() {
   if (jobs) return jobs;
-  jobs = new Map();
+  const next = new Map();
   let raw = null;
   try { raw = JSON.parse(fs.readFileSync(FILE(), 'utf8')); }
-  catch (e) { if (e.code !== 'ENOENT') slog('error', 'publish/jobs.json unreadable — starting empty', { err: e.message }); }
-  for (const j of raw?.jobs || []) if (j?.id && STATUSES.includes(j.status)) jobs.set(j.id, j);
+  catch (e) {
+    if (e.code === 'ENOENT') { jobs = next; return jobs; } // a fresh queue
+    raw = undefined;
+  }
+  // a file that is not ours (bad JSON, wrong root, broken records) is kept aside for recovery, never overwritten
+  const ok = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.version === 1 && Array.isArray(raw.jobs);
+  if (!ok) {
+    const keep = `${FILE()}.corrupt-${Date.now()}`;
+    try { fs.renameSync(FILE(), keep); } catch {}
+    slog('error', 'publish/jobs.json is not a valid job store — moved aside, starting empty', { keptAs: path.basename(keep) });
+    jobs = next;
+    return jobs;
+  }
+  let bad = 0;
+  for (const j of raw.jobs) { if (validRecord(j)) next.set(j.id, j); else bad++; }
+  if (bad) slog('warn', `publish/jobs.json: ${bad} unreadable job record(s) skipped`);
+  jobs = next;
   return jobs;
 }
 function persist() {
   fs.mkdirSync(path.dirname(FILE()), { recursive: true });
   writeFileAtomic(FILE(), JSON.stringify({ version: 1, jobs: [...load().values()] }, null, 1), { mode: 0o600 });
+}
+/**
+ * Applies a change to a job and writes the store; if the write fails (disk full, permissions) the job is put back the
+ * way it was, so memory never holds a state that is not on disk. Listeners hear only about saved changes.
+ */
+function commit(job, mutate, why) {
+  const before = structuredClone(job);
+  mutate();
+  job.updatedAt = new Date().toISOString();
+  try { persist(); }
+  catch (e) {
+    for (const k of Object.keys(job)) if (!(k in before)) delete job[k];
+    Object.assign(job, before);
+    throw Object.assign(new Error(`مش قادر أحفظ حالة النشر على الجهاز: ${e.message}`), { status: 507, cause: e });
+  }
+  for (const fn of listeners) { try { fn(job, why); } catch (e) { slog('error', 'publish listener failed', { err: e.message }); } }
 }
 /** Forget the in-memory copy (tests use it to simulate a restart). */
 export function _reload() { jobs = null; load(); }
@@ -65,8 +100,8 @@ export function listJobs({ projectId, platform, status, accountId } = {}) {
     .sort((a, b) => orderKey(a).localeCompare(orderKey(b)));
 }
 
-export function findDuplicate(key) {
-  return allJobs().find((j) => j.dedupeKey === key && (ACTIVE.has(j.status) || j.status === 'published')) || null;
+export function findDuplicate(key, { except = null } = {}) {
+  return allJobs().find((j) => j.id !== except && j.dedupeKey === key && (ACTIVE.has(j.status) || j.status === 'published')) || null;
 }
 
 export function insertJob(fields) {
@@ -85,34 +120,36 @@ export function insertJob(fields) {
     createdAt: now, updatedAt: now,
   };
   load().set(job.id, job);
-  touch(job, 'created');
+  try { persist(); } catch (e) { load().delete(job.id); throw Object.assign(new Error(`مش قادر أحفظ مهمة النشر على الجهاز: ${e.message}`), { status: 507, cause: e }); }
+  for (const fn of listeners) { try { fn(job, 'created'); } catch (e) { slog('error', 'publish listener failed', { err: e.message }); } }
   return job;
 }
 
-function touch(job, why) {
-  job.updatedAt = new Date().toISOString();
-  persist();
-  for (const fn of listeners) { try { fn(job, why); } catch (e) { slog('error', 'publish listener failed', { err: e.message }); } }
-}
-
-/** Status change through the transition table; anything else is a programming error (409 for the API). */
 export function setStatus(job, status, { note = '', ...patch } = {}) {
   if (!canMove(job.status, status)) throw Object.assign(new Error(`ما ينفعش تنقل المهمة من «${job.status}» لـ «${status}»`), { status: 409 });
-  const changed = job.status !== status;
-  Object.assign(job, patch, { status });
-  if (changed) { job.history.push({ at: new Date().toISOString(), status, note: String(note).slice(0, 200) }); if (job.history.length > 50) job.history.splice(0, job.history.length - 50); }
-  touch(job, 'status');
+  commit(job, () => {
+    const changed = job.status !== status;
+    Object.assign(job, patch, { status });
+    if (changed) { job.history.push({ at: new Date().toISOString(), status, note: String(note).slice(0, 200) }); if (job.history.length > 50) job.history.splice(0, job.history.length - 50); }
+  }, 'status');
   return job;
 }
 
-export function patchJob(job, patch, why = 'patch') { Object.assign(job, patch); touch(job, why); return job; }
+export function patchJob(job, patch, why = 'patch') { commit(job, () => Object.assign(job, patch), why); return job; }
 
 /** Progress is frequent: memory first, disk at most every 2 s (the session offset is the durable part). */
 let progressTimer = null;
 export function setProgress(job, f) {
   job.progress = Math.max(0, Math.min(1, f));
   for (const fn of listeners) { try { fn(job, 'progress'); } catch {} }
-  if (!progressTimer) progressTimer = setTimeout(() => { progressTimer = null; persist(); }, 2000);
+  if (!progressTimer) {
+    progressTimer = setTimeout(() => {
+      progressTimer = null;
+      // a failed write here only loses a progress figure; the next update tries again (never crash the server from a timer)
+      try { persist(); } catch (e) { slog('warn', 'publish progress not saved', { err: e.message }); }
+    }, 2000);
+    progressTimer.unref?.();
+  }
 }
 
 export function appendLog(job, line) {
@@ -133,8 +170,8 @@ export function sessionOf(job) {
 }
 export function setSession(job, s) {
   if (s?.uri) addSecret(s.uri);
-  job.session = s ? seal(DATA_DIR, JSON.stringify(s)) : null;
-  touch(job, 'session');
+  const sealed = s ? seal(DATA_DIR, JSON.stringify(s)) : null;
+  commit(job, () => { job.session = sealed; }, 'session');
 }
 
 /** What the API and the browser see: no session, nothing sealed. */

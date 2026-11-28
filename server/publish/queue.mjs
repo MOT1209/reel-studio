@@ -144,8 +144,9 @@ async function runJob(job, ctl) {
       session: { get: () => J.sessionOf(job), set: (s) => J.setSession(job, s), clear: () => J.setSession(job, null) },
       log: (line) => jlog(job, line),
     });
-    if (job.session) J.setSession(job, null); // the upload URL is useless (and sensitive) once the video exists
-    J.setStatus(job, 'published', { progress: 1, remote: { id: r.remoteId, url: r.url, privacy: r.privacy || null, at: new Date().toISOString() }, warnings: [...(job.warnings || []), ...(r.warnings || [])], note: 'published' });
+    // "published" and dropping the upload session are one write: a stop in between can never lose both the session
+    // (which knows the video id) and the result, so a resumed job never uploads the video twice
+    J.setStatus(job, 'published', { session: null, progress: 1, remote: { id: r.remoteId, url: r.url, privacy: r.privacy || null, at: new Date().toISOString() }, warnings: [...(job.warnings || []), ...(r.warnings || [])], note: 'published' });
     jlog(job, `✔ اتنشر: ${r.url}${r.privacy ? ` (${r.privacy})` : ''}`);
     for (const w of r.warnings || []) jlog(job, `⚠ ${w}`);
     deps.notify(job.projectId, 'project.published', { platform: job.platform, job: job.id, videoId: r.remoteId, url: r.url, privacy: r.privacy || null, account: acct.name || job.accountName || null });
@@ -343,6 +344,10 @@ export function retryJob(id) {
   const j = need(id);
   if (!['failed', 'recovering', 'awaiting_account'].includes(j.status)) throw err(409, 'ينفع تعيد المحاولة على مهمة فشلت بس');
   if (running.has(id)) throw err(409, 'المهمة شغالة بالفعل');
+  // another job may have published (or be publishing) the same video on the same account since this one failed;
+  // only a copy the user asked for explicitly ("publish another copy") may go anyway
+  const dup = j.duplicateOf ? null : J.findDuplicate(j.dedupeKey, { except: j.id });
+  if (dup) throw err(409, dup.status === 'published' ? 'الفيديو ده اتنشر بالفعل على نفس الحساب من مهمة تانية' : 'فيه مهمة تانية شغالة لنفس الفيديو على نفس الحساب', { duplicateOf: dup.id });
   const warnings = revalidate(j);
   J.setStatus(j, readyStatus(j), { attempts: 0, error: null, nextAttemptAt: null, warnings, note: 'retry' });
   jlog(j, '↻ إعادة محاولة');
@@ -361,7 +366,10 @@ export function updateJob(id, { metadata, scheduledAt } = {}) {
   if (scheduledAt !== undefined) patch.scheduledAt = parseWhen(scheduledAt);
   const v = validateJob(adapter, { ...j, ...patch }, mediaOf(project));
   if (v.errors.length) throw err(400, v.errors.join(' · '), { errors: v.errors });
+  // a saved resumable session carries the metadata it was opened with: an edit must start a new upload to take effect
+  const dropSession = !!(patch.metadata && j.session);
   J.patchJob(j, { ...patch, warnings: v.warnings, error: j.error?.code === 'invalid_metadata' ? null : j.error });
+  if (dropSession) { J.setSession(j, null); jlog(j, '↻ البيانات اتغيرت — الرفع هيبدأ من الأول عشان التعديل يوصل'); }
   if (['ready', 'scheduled'].includes(j.status)) J.setStatus(j, readyStatus(j), { note: 'edited' });
   jlog(j, '✎ البيانات اتعدلت');
   schedule(0);
@@ -407,6 +415,16 @@ export function accountsChanged(platform) {
   for (const j of J.listJobs({ platform, status: 'awaiting_account' })) {
     const acct = linkedAccount(platform, j.accountId);
     if (!acct) continue;
+    // binding the account changes the duplicate key: a job for the same video on that account may exist already
+    const accountId = j.accountId || acct.id;
+    const key = J.dedupeKey({ projectId: j.projectId, platform, accountId, renderStamp: j.video?.renderStamp });
+    const dup = j.duplicateOf ? null : J.findDuplicate(key, { except: j.id });
+    if (dup) {
+      J.setStatus(j, 'cancelled', { accountId, dedupeKey: key, duplicateOf: dup.id, note: 'duplicate after account link' });
+      jlog(j, `■ اتلغت: نفس الفيديو ${dup.status === 'published' ? 'اتنشر' : 'في الطابور'} بالفعل على «${acct.name || ''}»`);
+      continue;
+    }
+    J.patchJob(j, { dedupeKey: key }, 'account');
     J.setStatus(j, j.scheduledAt && Date.parse(j.scheduledAt) > Date.now() ? 'scheduled' : 'ready', { accountId: j.accountId || acct.id, accountName: acct.name || j.accountName, error: null, note: 'account linked' });
     jlog(j, `✔ الحساب اتربط «${acct.name || ''}» — المهمة دخلت الطابور`);
     n++;
