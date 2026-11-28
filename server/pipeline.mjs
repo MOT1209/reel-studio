@@ -12,7 +12,9 @@ import { makeStages } from './stage-run.mjs';
 import { assertStoryboard } from './scene-schema.mjs';
 import { iconsFor } from './icons.mjs';
 import { redact, log as slog } from './logger.mjs';
-import { uploadVideo, videoMetadata, youtubeStatus } from './youtube.mjs';
+import * as Q from './publish/queue.mjs';
+import { registerAdapter } from './publish/registry.mjs';
+import youtubeAdapter from './publish/adapters/youtube.mjs';
 import { effectiveEdit, cleanEdit, layoutFor } from './edit.mjs';
 import { facesFor, typographyFor } from './fonts.mjs';
 import { getAsset } from './assets.mjs';
@@ -59,6 +61,7 @@ export function publicProject(p) {
   const { lastPreview, icons, chapters, ...rest } = p;
   return {
     ...rest, running: running.has(p.id) ? running.get(p.id).stage : null,
+    publish: Q.projectSummary(p), publishing: Q.projectPublishing(p),
     chapters: chapters?.length ? publicChapters(chapters) : null,
     iconKeys: icons ? Object.fromEntries(Object.entries(icons).map(([k, v]) => [k, v.key])) : null,
     chapterProgress: chapters?.length ? chapterProgress(p) : null,
@@ -100,6 +103,8 @@ export function createProject({ topic, seconds = 30, approvals = {}, voiceMode =
     approvals: Object.fromEntries(STAGES.map((s) => [s, (approvals[s] || getSettings().approvals?.[s]) === 'wait' ? 'wait' : 'auto'])),
     options: {
       forceTemplate: TEMPLATES.includes(options.forceTemplate) ? options.forceTemplate : null, publish: options.publish ?? !!getSettings().youtube?.autoPublish,
+      publishMode: Q.MODES.includes(options.publishMode) ? options.publishMode : (options.publish ?? !!getSettings().youtube?.autoPublish) ? 'auto' : 'manual',
+      publishTargets: Array.isArray(options.publishTargets) && options.publishTargets.length ? options.publishTargets.filter((t) => typeof t === 'string').slice(0, 10) : ['youtube'],
       dialect: ['msa', 'levantine', 'gulf'].includes(options.dialect) ? options.dialect : 'egyptian', research: options.research !== false,
       chapters: options.chapters === true ? true : options.chapters === false ? false : 'auto',
       chapterSeconds: Number.isFinite(chapterSeconds) && chapterSeconds >= 5 && chapterSeconds <= 600 ? chapterSeconds : null,
@@ -123,6 +128,8 @@ export async function deleteProject(id) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
   await cancel(id);
+  await Q.cancelProjectJobs(id);
+  Q.J.removeJobsOfProject(id);
   cache.delete(id);
   fs.rmSync(projectDir(id), { recursive: true, force: true });
 }
@@ -167,7 +174,7 @@ function isChaptered(p) {
 }
 
 // ---- control -------------------------------------------------------------------
-export function runPipeline(id) {
+export function runPipeline(id, { renderApproved = false } = {}) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
   if (running.has(id)) return false;
@@ -178,6 +185,7 @@ export function runPipeline(id) {
   }
   const entry = { stage: null, controller: null };
   running.set(id, entry);
+  const renderWasDone = p.stages.render.status === 'done';
   entry.promise = (async () => {
     try {
       for (const stage of STAGES) {
@@ -219,25 +227,23 @@ export function runPipeline(id) {
       running.delete(id);
       save(p);
     }
-    if (p.stages.render.status === 'done' && p.options?.publish && !p.publish?.videoId && p.publish?.status !== 'running' && youtubeStatus().linked) {
-      publishProject(id).catch(() => {});
-    }
+    // the publishing mode decides what happens next (manual: nothing; review: jobs wait; auto: jobs are queued)
+    if (p.stages.render.status === 'done' && (renderApproved || !renderWasDone)) Q.onRenderComplete(id);
   })();
   return true;
 }
 
 /** Stops every running pipeline and publish and waits for them (used by the graceful shutdown). */
 export async function shutdown() {
-  // running stages AND uploads (auto-publish starts after the stage loop, manual ones are not in `running` at all)
-  const ids = [...new Set([...running.keys(), ...publishing.keys()])];
-  for (const id of publishing.keys()) cancelPublish(id);
-  await Promise.all([...ids.map((id) => stopRun(id)), ...[...publishDone.values()]]);
+  // running stages AND uploads: an interrupted upload keeps its session and resumes at the next start
+  const ids = [...running.keys()];
+  const [uploads] = await Promise.all([Q.shutdown(), ...ids.map((id) => stopRun(id))]);
   for (const id of ids) { const p = cache.get(id); if (p) { try { save(p); } catch {} } }
-  return ids.length;
+  return ids.length + uploads;
 }
 
+/** Cancel = stop the pipeline; publishing jobs are cancelled separately (they have their own controls). */
 export async function cancel(id) {
-  cancelPublish(id);
   return stopRun(id);
 }
 
@@ -266,7 +272,7 @@ export async function approve(id, stage) {
   p.stages[stage].status = 'done';
   log(p, stage, '✔ approved');
   save(p);
-  runPipeline(id);
+  runPipeline(id, { renderApproved: stage === 'render' });
 }
 
 export async function rerun(id, stage) {
@@ -485,64 +491,47 @@ export async function regenerateScene(id, k, { hint = '' } = {}) {
   } finally { regenerating.delete(id); }
 }
 
-// ---- publish (YouTube) ------------------------------------------------------------
-const publishing = new Map(); // id → AbortController
-const publishDone = new Map(); // id → promise of the running upload (the shutdown waits for it)
-function plog(p, line) {
-  p.publish = p.publish || { status: 'idle', log: [] };
-  const entry = `[${new Date().toISOString().slice(11, 19)}] ${redact(line)}`;
-  p.publish.log.push(entry); if (p.publish.log.length > 100) p.publish.log.splice(0, p.publish.log.length - 100);
-  bus(p.id).emit('event', { type: 'log', data: { stage: 'publish', line: entry } });
-}
-/** Uploads the rendered video. Resolves when done; errors are stored on p.publish. */
-export async function publishProject(id, { privacy } = {}) {
+// ---- publish ----------------------------------------------------------------------
+// The queue (server/publish/queue.mjs) owns publishing; these wrappers keep the original project endpoints.
+registerAdapter(youtubeAdapter);
+Q.configure({
+  getProject, projectDir,
+  emit: (id, ev) => bus(id).emit('event', ev),
+  notify: (id, type, data) => { const p = getProject(id); if (p) notifyProject(p, type, data); },
+  onProjectChange: (id) => { const p = cache.get(id); if (p) bus(id).emit('event', { type: 'state', data: publicProject(p) }); },
+});
+export const startPublishing = () => Q.init();
+
+/** "Publish" in the render panel: one manual YouTube job (or the targets given). */
+export function publishProject(id, { privacy, platforms, metadata, scheduledAt, allowDuplicate = false } = {}) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
-  if (p.stages.render.status !== 'done' || !p.render) throw httpError(409, 'الرندر لسه ما خلصش');
-  if (publishing.has(id)) throw httpError(409, 'النشر شغال بالفعل');
-  const st = youtubeStatus();
-  if (!st.linked) throw httpError(409, 'القناة مش مربوطة — اربطها من الإعدادات ← يوتيوب');
-  const priv = ['private', 'unlisted', 'public'].includes(privacy) ? privacy : getSettings().youtube.privacy || 'private';
-  const ctl = new AbortController();
-  publishing.set(id, ctl);
-  let finish; publishDone.set(id, new Promise((r) => { finish = r; }));
-  p.publish = { ...(p.publish || {}), status: 'running', error: null, progress: 0, log: p.publish?.log || [] };
-  const meta = videoMetadata(p);
-  plog(p, `▶ رفع على قناة «${st.channel?.title || '?'}» (${priv}) — "${meta.title}"`);
-  save(p);
-  let last = 0;
-  try {
-    const r = await uploadVideo(path.join(projectDir(id), 'video.mp4'), meta, {
-      privacy: priv, signal: ctl.signal,
-      onProgress: (f) => {
-        p.publish.progress = f;
-        if (f - last >= 0.1 || f === 1) { last = f; bus(id).emit('event', { type: 'progress', data: { stage: 'publish', frame: Math.round(f * 100), total: 100 } }); }
-      },
-    });
-    Object.assign(p.publish, { status: 'done', videoId: r.videoId, url: r.url, privacy: r.privacy, channel: st.channel, at: new Date().toISOString() });
-    plog(p, `✔ اتنشر: ${r.url} (${r.privacy})`);
-    notifyProject(p, 'project.published', { videoId: r.videoId, url: r.url, privacy: r.privacy, channel: st.channel?.title || null });
-  } catch (e) {
-    const cancelled = ctl.signal.aborted;
-    Object.assign(p.publish, { status: cancelled ? 'idle' : 'error', error: cancelled ? null : e.message });
-    plog(p, cancelled ? '■ النشر اتلغى' : `✖ ${e.message}`);
-    if (!cancelled) notifyProject(p, 'project.publish.failed', { error: redact(e.message) });
-  } finally {
-    publishing.delete(id);
-    publishDone.delete(id);
-    save(p);
-    finish();
+  const targets = Array.isArray(platforms) && platforms.length ? platforms : ['youtube'];
+  const meta = { ...(metadata && typeof metadata === 'object' ? metadata : {}) };
+  if (privacy) meta.youtube = { ...(meta.youtube || {}), privacy };
+  const r = Q.createJobs({ projectId: id, targets, metadata: meta, scheduledAt, mode: 'manual', allowDuplicate: !!allowDuplicate, onInvalid: 'reject' });
+  if (!r.jobs.length) throw Object.assign(httpError(r.refused[0]?.code === 'duplicate' ? 409 : 400, r.refused.map((x) => x.reason).join(' · ') || 'ما اتعملتش مهمة نشر'), { refused: r.refused });
+  return { jobs: r.jobs.map(Q.J.publicJob), refused: r.refused };
+}
+/** Publishing mode (manual | review | auto) and targets; `publish: true/false` is the old switch (auto / manual). */
+export function setPublishOption(id, on) { return setPublishing(id, { mode: on ? 'auto' : 'manual' }); }
+export function setPublishing(id, { mode, targets } = {}) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  const o = { ...(p.options || {}) };
+  if (mode !== undefined) {
+    if (!Q.MODES.includes(mode)) throw httpError(400, 'publishMode must be manual, review or auto');
+    o.publishMode = mode; o.publish = mode === 'auto';
   }
-  return p.publish;
-}
-export function setPublishOption(id, on) {
-  const p = getProject(id);
-  if (!p) throw httpError(404, 'project not found');
-  p.options = { ...(p.options || {}), publish: !!on };
+  if (targets !== undefined) {
+    if (!Array.isArray(targets) || !targets.length || targets.some((t) => typeof t !== 'string' || !/^[a-z0-9-]{2,30}$/.test(t))) throw httpError(400, 'publishTargets must be a list of platform ids');
+    o.publishTargets = [...new Set(targets)].slice(0, 10);
+  }
+  p.options = o;
   save(p);
   return p;
 }
-export function cancelPublish(id) { publishing.get(id)?.abort(); }
+export function cancelPublish(id) { return Q.cancelProjectJobs(id); }
 
 /** Subtitle export follows the project's trim and digit style. */
 export function subtitleOptions(p) {

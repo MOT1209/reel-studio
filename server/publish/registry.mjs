@@ -1,0 +1,93 @@
+// Publishing platforms: what each API can do, and which adapter implements it.
+// Capabilities come from the platforms' official API documentation (links in `docs`) and change over time, so a local
+// file data/publish/capabilities.json can override any field per platform without touching the code, e.g.
+//   { "youtube": { "limits": { "titleMax": 90 } } }
+// Platforms with no registered adapter (`implemented: false`) are listed (the UI shows them) but no job can be created for them yet.
+import fs from 'node:fs';
+import path from 'node:path';
+import { DATA_DIR } from '../settings.mjs';
+import { log as slog } from '../logger.mjs';
+
+const BASE = {
+  youtube: {
+    name: 'YouTube', accountKind: 'channel',
+    formats: ['mp4', 'mov', 'webm'], videoCodecs: ['h264', 'hevc', 'vp9', 'av1'],
+    aspects: 'any', durationMaxSec: null, // long uploads need a verified account; checked by YouTube, not here
+    shorts: { maxSec: 180, maxAspect: 1 }, // Shorts: up to 3 min, square or vertical
+    limits: { titleMax: 100, descriptionMax: 5000, tagsTotalMax: 500 },
+    privacy: ['private', 'unlisted', 'public'],
+    scheduling: 'queue', // Reel Studio's queue starts the upload at the scheduled time
+    upload: 'resumable', statusPolling: false,
+    metadata: ['title', 'description', 'tags', 'categoryId', 'language', 'privacy', 'madeForKids', 'playlistId', 'thumbnail'],
+    docs: 'https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol',
+    requirements: ['Uploads from an unverified Google Cloud project stay Private until it passes the YouTube API audit.', 'API quota depends on the Google Cloud project (Cloud Console → Quotas).'],
+  },
+  tiktok: {
+    name: 'TikTok', accountKind: 'user',
+    formats: ['mp4', 'webm', 'mov'], videoCodecs: ['h264', 'hevc', 'vp8', 'vp9'],
+    aspects: 'any', durationMaxSec: null, // the real limit comes from creator_info/query per account
+    limits: { titleMax: 2200 },
+    privacy: ['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS', 'FOLLOWER_OF_CREATOR', 'SELF_ONLY'],
+    scheduling: 'queue', upload: 'chunked (FILE_UPLOAD)', statusPolling: true,
+    metadata: ['title', 'privacy', 'disableComment', 'disableDuet', 'disableStitch', 'coverTimestampMs'],
+    docs: 'https://developers.tiktok.com/doc/content-posting-api-get-started',
+    requirements: ['Apps that have not passed TikTok\'s audit can only post as SELF_ONLY (private).'],
+  },
+  facebook: {
+    name: 'Facebook Pages', accountKind: 'page',
+    formats: ['mp4', 'mov'], videoCodecs: ['h264', 'hevc'],
+    aspects: 'any', durationMaxSec: null, reels: { minSec: 3, maxSec: 90, aspect: '9:16' },
+    limits: { titleMax: 255, descriptionMax: 63206 },
+    privacy: [], scheduling: 'native', upload: 'resumable (rupload)', statusPolling: true,
+    metadata: ['title', 'description', 'thumbnail', 'scheduledAt'],
+    docs: 'https://developers.facebook.com/docs/video-api/guides/reels-publishing',
+    requirements: ['Pages only (not personal profiles).', 'Needs pages_manage_posts and App Review for production.'],
+  },
+  instagram: {
+    name: 'Instagram', accountKind: 'professional',
+    formats: ['mp4', 'mov'], videoCodecs: ['h264', 'hevc'],
+    aspects: ['9:16', '4:5', '1:1'], durationMaxSec: 900, reels: { minSec: 3, maxSec: 900 },
+    limits: { captionMax: 2200, hashtagsMax: 30 },
+    privacy: [], scheduling: 'queue', upload: 'resumable container (rupload)', statusPolling: true,
+    metadata: ['caption', 'coverUrl', 'thumbOffsetMs', 'shareToFeed'],
+    docs: 'https://developers.facebook.com/docs/instagram-platform/content-publishing',
+    requirements: ['Professional accounts linked to a Facebook Page (Facebook Login).', 'Publishing is rate limited per account (content_publishing_limit).'],
+  },
+};
+
+const CAPS_FILE = () => path.join(DATA_DIR, 'publish', 'capabilities.json');
+const adapters = new Map(); // platform → adapter
+
+function merge(a, b) {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return b === undefined ? a : b;
+  const out = { ...(a || {}) };
+  for (const [k, v] of Object.entries(b)) out[k] = merge(a?.[k], v);
+  return out;
+}
+function overrides() {
+  try { return JSON.parse(fs.readFileSync(CAPS_FILE(), 'utf8')); }
+  catch (e) { if (e.code !== 'ENOENT') slog('warn', 'publish/capabilities.json ignored', { err: e.message }); return {}; }
+}
+
+/** Capabilities of every known platform (with local overrides). */
+export function capabilities() {
+  const o = overrides(), out = {};
+  for (const id of new Set([...Object.keys(BASE), ...adapters.keys()])) {
+    const base = BASE[id] || adapters.get(id)?.capabilities || { name: id };
+    out[id] = { ...merge(base, o[id]), id, implemented: adapters.has(id) };
+  }
+  return out;
+}
+export const capabilitiesOf = (id) => capabilities()[id] || null;
+
+/**
+ * Adapter interface:
+ *   id, status() → { configured, linked, account: { id, name } | null }
+ *   prepare(project, overrides, settings) → metadata
+ *   validate(job, media) → { errors: [], warnings: [] }
+ *   upload(job, ctx) → { remoteId, url, privacy, warnings? }   ctx: { file, signal, onProgress, session: { get, set, clear }, log }
+ */
+export function registerAdapter(adapter) { adapters.set(adapter.id, adapter); }
+export function unregisterAdapter(id) { adapters.delete(id); }
+export const getAdapter = (id) => adapters.get(id) || null;
+export const platformIds = () => Object.keys(capabilities());
