@@ -181,6 +181,11 @@ async function main() {
   await waitFor('new thumbnails', async () => { const t = (await api(`/api/projects/${p.id}`)).thumbnails; return t.status === 'done' && t.at !== th.at; }, 60000);
   const thData = await api(`/api/projects/${p.id}/thumb-data`);
   check('thumbnails: the *marked* word is the highlighted one', JSON.stringify(thData.runs) === JSON.stringify([{ text: 'ليه ', hi: false }, { text: 'السما', hi: true }, { text: ' زرقا؟', hi: false }]));
+  // a 70-letter word with no space cannot wrap: it is allowed to break instead of overflowing the picture
+  const before = (await api(`/api/projects/${p.id}`)).thumbnails.at;
+  await api(`/api/projects/${p.id}/thumbnails`, { method: 'POST', body: JSON.stringify({ text: 'W'.repeat(70) }) });
+  const longT = await waitFor('long-word thumbnails', async () => { const t = (await api(`/api/projects/${p.id}`)).thumbnails; return t.status !== 'running' && (t.at !== before || t.status === 'error') && t; }, 60000);
+  check('thumbnails: a long word with no space still makes all three designs', longT.status === 'done' && longT.options.length === 3, longT.error || '');
   const bad = await fetch(`${BASE}/api/projects/${p.id}/thumbnail`, { method: 'PUT', headers: { Origin: BASE, 'Content-Type': 'application/json' }, body: JSON.stringify({ choice: 5 }) });
   check('thumbnails: choosing a design that does not exist is refused', bad.status === 400);
   await api(`/api/projects/${p.id}/thumbnail`, { method: 'PUT', body: JSON.stringify({ choice: 2 }) });
@@ -209,6 +214,9 @@ async function main() {
   check('youtube: video uploaded (resumable, chunked) with title/#shorts/privacy', pub.url?.startsWith('https://youtu.be/') && last.bytes === fs.statSync(video).size && last.chunks > 1
     && last.meta.snippet.title.includes(proj.script.title) && last.meta.snippet.title.includes('#shorts') && last.meta.status.privacyStatus === 'unlisted' && last.mp4 === 'ftyp',
     `${pub.url} · ${last.chunks} chunks · ${last.meta.status.privacyStatus}`);
+  // publish.status is "done" as soon as the video is up; the thumbnail request follows it
+  await waitFor('thumbnail on YouTube', async () => { const t = (await api(`/api/projects/${p.id}`)).publish.thumbnail; if (t?.error) throw Object.assign(new Error(t.error), { fatal: true }); return t?.file === 'thumb-3.jpg'; }, 30000);
+  Object.assign(pub, (await api(`/api/projects/${p.id}`)).publish);
   const ytThumb = await (await fetch(`http://127.0.0.1:${MOCK_PORT}/yt/_thumb`)).json();
   check('youtube: the chosen thumbnail is set on the uploaded video', ytThumb?.videoId === pub.videoId && ytThumb.bytes === chosenBytes && ytThumb.type === 'image/jpeg' && pub.thumbnail?.file === 'thumb-3.jpg',
     `${ytThumb?.videoId} · ${ytThumb?.bytes} B`);

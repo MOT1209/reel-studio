@@ -543,6 +543,7 @@ export async function publishProject(id, { privacy } = {}) {
 }
 // ---- thumbnails ------------------------------------------------------------------
 const thumbing = new Map(); // id → promise of the running generation
+const thumbUploads = new Map(); // id → tail of the queued thumbnail uploads (a re-choice on a published video)
 /** thumbnails exist and were made from the current render */
 function thumbsFresh(p) {
   const t = p.thumbnails;
@@ -565,12 +566,21 @@ export function generateThumbnails(id, { text } = {}) {
   if (!p) return Promise.reject(httpError(404, 'project not found'));
   const video = path.join(projectDir(id), 'video.mp4');
   if (p.stages.render.status !== 'done' || !p.render || !fs.existsSync(video)) return Promise.reject(httpError(409, 'الصورة المصغّرة بتتعمل من الفيديو — استنى الرندر يخلص'));
-  if (thumbing.has(id)) return thumbing.get(id);
+  // a job already running may belong to an earlier render or another text: let it finish, then make sure the
+  // designs match the current render (a plain second call for the same render just gets the finished designs)
+  if (thumbing.has(id)) {
+    return thumbing.get(id).catch(() => {}).then(() => {
+      const cur = getProject(id);
+      return cur && text === undefined && thumbsFresh(cur) ? cur.thumbnails : generateThumbnails(id, { text });
+    });
+  }
   const job = (async () => {
-    const prev = p.thumbnails || {};
-    p.thumbnails = { ...prev, text: thumbText(p, text), status: 'running', error: null };
-    save(p);
+    await null; // the map entry below exists before anything here can fail and clean it up
+    let prev = {};
     try {
+      prev = p.thumbnails || {};
+      p.thumbnails = { ...prev, text: thumbText(p, text), status: 'running', error: null };
+      save(p);
       const renderAt = p.render.at || null;
       await cutStills(video, projectDir(id), { duration: p.render.duration, width: p.render.width, height: p.render.height });
       p.thumbnails.renderAt = renderAt; // thumbData() versions the still URLs with it
@@ -582,11 +592,10 @@ export function generateThumbnails(id, { text } = {}) {
       save(p);
       return p.thumbnails;
     } catch (e) {
-      Object.assign(p.thumbnails, { status: 'error', error: e.message });
-      log(p, 'render', `✖ الصورة المصغّرة: ${e.message}`);
-      save(p);
+      p.thumbnails = { ...(p.thumbnails || prev), status: 'error', error: e.message };
+      try { log(p, 'render', `✖ الصورة المصغّرة: ${e.message}`); save(p); } catch {}
       throw e;
-    } finally { thumbing.delete(id); }
+    } finally { if (thumbing.get(id) === job) thumbing.delete(id); }
   })();
   thumbing.set(id, job);
   return job;
@@ -599,7 +608,14 @@ export async function chooseThumbnail(id, n) {
   if (p.thumbnails?.status !== 'done' || !Number.isInteger(k) || k < 0 || k >= (p.thumbnails.options?.length || 0)) throw httpError(400, 'اختيار صورة مش موجود');
   p.thumbnails.chosen = k;
   save(p);
-  if (p.publish?.status === 'done' && p.publish.videoId && youtubeStatus().linked) await applyThumbnail(p);
+  if (p.publish?.status === 'done' && p.publish.videoId && youtubeStatus().linked) {
+    // one upload at a time per project, each reading the choice when it starts: the last choice is the one on YouTube
+    const upload = (thumbUploads.get(id) || Promise.resolve()).then(() => applyThumbnail(p));
+    const tail = upload.catch(() => {});
+    thumbUploads.set(id, tail);
+    tail.then(() => { if (thumbUploads.get(id) === tail) thumbUploads.delete(id); });
+    await upload;
+  }
   return publicProject(p);
 }
 /** Sets the chosen design on the uploaded video. A refusal is logged, never fails the publish. */

@@ -83,15 +83,21 @@
 
     await Promise.all([...T.querySelectorAll('img')].map((im) => (im.complete ? im.decode().catch(() => {}) : new Promise((ok) => { im.onload = ok; im.onerror = ok; }))));
 
-    // the largest size at which the title fits its box (no clipped word, at most 4 lines)
+    // the largest size at which the title fits its box: no clipped word, at most 4 lines
     const box = T.querySelector('.title'), inner = box.firstElementChild;
-    let size = 150;
-    for (; size > 40; size -= 4) {
+    const fitsAt = (size, maxLines) => {
       box.style.fontSize = size + 'px';
-      const lines = Math.round(inner.getBoundingClientRect().height / (size * 1.18));
-      if (inner.scrollWidth <= box.clientWidth + 1 && inner.getBoundingClientRect().height <= box.clientHeight && lines <= 4) break;
+      const h = inner.getBoundingClientRect().height;
+      return inner.scrollWidth <= box.clientWidth + 1 && h <= box.clientHeight && Math.round(h / (size * 1.18)) <= maxLines;
+    };
+    const largest = (maxLines, min) => { for (let size = 150; size >= min; size -= 4) if (fitsAt(size, maxLines)) return size; return null; };
+    let size = largest(4, 40);
+    if (size === null) { // a word wider than the box at every size (a long token with no space): let it break,
+      box.style.overflowWrap = 'anywhere'; // over as many lines as the box holds
+      size = largest(Infinity, 30);
     }
-    window.__size = size;
+    if (size === null) throw new Error('the title does not fit the thumbnail — shorten it');
+    window.__size = size; // the size the box is left at (largest() stops on it)
     window.__ready = true;
   } catch (e) { window.__error = e.message || String(e); }
 })();

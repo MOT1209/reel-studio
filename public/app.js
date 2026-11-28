@@ -222,6 +222,7 @@ async function canvasWrite(req) {
   if (r === undefined) graph?.resync();
   return r;
 }
+const thumbDraft = new Map(); // project id → thumbnail text typed but not sent yet
 /** pick a thumbnail design (canvas or render panel); on a published video it also replaces the one on YouTube */
 function chooseThumb(k) {
   const pid = current.id;
@@ -379,7 +380,7 @@ function renderStagePanel() {
     // thumbnails: made from the video after every render; the chosen one is uploaded with the video
     const t = p.thumbnails || {}, tv = encodeURIComponent(t.at || '');
     html += `<div class="thumbs" id="thumbSection"><h4>الصورة المصغّرة (يوتيوب)</h4>
-      <div class="row2"><input id="thumbText" maxlength="70" dir="auto" value="${esc((t.text ?? p.script?.title ?? '').slice(0, 70))}" aria-label="النص اللي على الصورة المصغّرة">
+      <div class="row2"><input id="thumbText" maxlength="70" dir="auto" value="${esc((thumbDraft.get(p.id) ?? t.text ?? p.script?.title ?? '').slice(0, 70))}" aria-label="النص اللي على الصورة المصغّرة">
         <button id="btnThumbs" ${t.status === 'running' ? 'disabled' : ''}>${t.status === 'running' ? 'بيتعمل…' : '↻ اعمل التصميمات'}</button></div>
       <p class="hint">حط كلمة بين نجمتين (مثلاً: ليه *السما* زرقا؟) عشان تتلوّن؛ من غير نجوم آخر كلمة هي اللي بتتلوّن. المختارة بتترفع مع الفيديو، ولو الفيديو اتنشر بالفعل بتتغيّر على يوتيوب كمان.</p>
       ${t.status === 'error' ? `<p class="err">${esc(t.error)}</p>` : ''}
@@ -402,7 +403,12 @@ function renderStagePanel() {
   el.innerHTML = html;
   if (s === 'render' && !p.render && st.status !== 'running') loadEstimate(p.id);
   bindStageButtons();
-  $('#btnThumbs')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/thumbnails`, { method: 'POST', body: JSON.stringify({ text: $('#thumbText').value }) })));
+  // what the user typed survives a re-render (a state event while they type re-renders on blur) until it is sent
+  $('#thumbText')?.addEventListener('input', (e) => thumbDraft.set(p.id, e.target.value));
+  $('#btnThumbs')?.addEventListener('click', async () => {
+    const r = await act(() => api(`/api/projects/${p.id}/thumbnails`, { method: 'POST', body: JSON.stringify({ text: $('#thumbText').value }) }));
+    if (r !== undefined) thumbDraft.delete(p.id);
+  });
   document.querySelectorAll('[data-thumb]').forEach((b) => b.addEventListener('click', () => chooseThumb(Number(b.dataset.thumb))));
   $('#btnPublish')?.addEventListener('click', async () => {
     const priv = $('#pubPrivacy').value;
