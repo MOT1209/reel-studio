@@ -133,8 +133,9 @@ export async function stopSeries(id) {
   const s = read(id);
   if (!s) throw P.httpError(404, 'series not found');
   for (let i = queue.length - 1; i >= 0; i--) if (queue[i].seriesId === id) queue.splice(i, 1);
-  for (const pid of s.projectIds) P.cancelPublish(pid);
-  if (current?.seriesId === id) await P.cancel(current.projectId);
+  // every project, not only the queue's current one: a project started outside the queue (an approved render
+  // finishing its thumbnail) must not publish after the stop either; a cancel on an idle project changes nothing
+  await Promise.all(s.projectIds.map((pid) => P.cancel(pid)));
   return publicSeries(s);
 }
 
