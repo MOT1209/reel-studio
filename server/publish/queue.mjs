@@ -166,7 +166,7 @@ export function mediaOf(project) {
   try { st = fs.statSync(file); } catch {}
   const r = project.render || {};
   return {
-    file: 'video.mp4', size: st?.size || 0, exists: !!st,
+    file: 'video.mp4', dir: deps.projectDir(project.id), size: st?.size || 0, exists: !!st,
     duration: r.duration || null, width: r.width || null, height: r.height || null, aspect: r.aspect || null, codec: r.codec || 'h264', format: 'mp4',
     renderStamp: `${project.stages?.render?.endedAt || ''}|${st ? Math.round(st.mtimeMs) : ''}|${st?.size || ''}`,
   };

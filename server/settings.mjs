@@ -26,7 +26,7 @@ export const DEFAULTS = {
   deepgram: { baseUrl: 'https://api.deepgram.com', apiKey: '', model: 'nova-3', language: 'ar' },
   tts: { provider: 'elevenlabs' }, // elevenlabs | openai
   openaiTts: { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o-mini-tts', voice: 'alloy', speed: 1, instructions: 'Speak like a warm, clear science narrator.' },
-  youtube: { clientId: '', clientSecret: '', privacy: 'private', autoPublish: false, tags: 'علوم, shorts, science', categoryId: '27' },
+  youtube: { clientId: '', clientSecret: '', privacy: 'private', autoPublish: false, tags: 'علوم, shorts, science', categoryId: '27', madeForKids: '', language: 'ar', playlistId: '', shortsTag: true },
   pexels: { apiKey: '' },
   pixabay: { apiKey: '' },
   unsplash: { accessKey: '' },
@@ -175,8 +175,14 @@ export function updateSettings(patch) {
         if (typeof v !== 'string' || v.startsWith('••••')) continue; // unchanged
         if (v.trim() === '') { delete next[sec][f]; continue; } // cleared
         next[sec][f] = v.trim();
-      } else if (f === 'autoPublish') {
+      } else if (f === 'autoPublish' || f === 'shortsTag') {
         next[sec][f] = v === true || v === 'true';
+      } else if (sec === 'youtube' && f === 'madeForKids') {
+        if (['', 'yes', 'no'].includes(v)) next[sec][f] = v; // '' = not chosen yet: every upload asks
+      } else if (sec === 'youtube' && f === 'language') {
+        if (typeof v === 'string' && /^([a-z]{2,3}(-[A-Za-z0-9]{2,8})?)?$/.test(v.trim())) next[sec][f] = v.trim();
+      } else if (sec === 'youtube' && f === 'playlistId') {
+        if (typeof v === 'string' && /^[\w-]{0,64}$/.test(v.trim())) next[sec][f] = v.trim();
       } else if (f === 'privacy') {
         if (['private', 'unlisted', 'public'].includes(v)) next[sec][f] = v;
       } else if (f === 'temperature') {

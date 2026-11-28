@@ -170,7 +170,7 @@ async function main() {
   // --- YouTube: link (OAuth + PKCE, mocked consent) → publish → unlink -------------------
   const ytBefore = await api('/api/youtube');
   check('youtube: not configured/linked by default', !ytBefore.configured && !ytBefore.linked);
-  await api('/api/settings', { method: 'PUT', body: JSON.stringify({ youtube: { clientId: 'mock-client.apps.googleusercontent.com', clientSecret: 'GOCSPX-mock-SECRET-7777', privacy: 'unlisted' } }) });
+  await api('/api/settings', { method: 'PUT', body: JSON.stringify({ youtube: { clientId: 'mock-client.apps.googleusercontent.com', clientSecret: 'GOCSPX-mock-SECRET-7777', privacy: 'unlisted', madeForKids: 'no' } }) });
   check('youtube: client secret masked like the other keys', !JSON.stringify(await api('/api/settings')).includes('SECRET-7777'));
   let hop = await fetch(`${BASE}/oauth/youtube/start`, { redirect: 'manual' });
   hop = await fetch(hop.headers.get('location'), { redirect: 'manual' }); // Google consent (mock) → redirect back
@@ -188,7 +188,7 @@ async function main() {
   const pub = (await api(`/api/projects/${p.id}`)).publish;
   const last = await (await fetch(`http://127.0.0.1:${MOCK_PORT}/yt/_last`)).json();
   check('youtube: video uploaded (resumable, chunked) with title/#shorts/privacy', pub.url?.startsWith('https://youtu.be/') && last.bytes === fs.statSync(video).size && last.chunks > 1
-    && last.meta.snippet.title.includes(proj.script.title) && last.meta.snippet.title.includes('#shorts') && last.meta.status.privacyStatus === 'unlisted' && last.mp4 === 'ftyp',
+    && last.meta.snippet.title.includes(proj.script.title) && last.meta.snippet.title.includes('#shorts') && last.meta.status.privacyStatus === 'unlisted' && last.meta.status.selfDeclaredMadeForKids === false && last.mp4 === 'ftyp',
     `${pub.url} · ${last.chunks} chunks · ${last.meta.status.privacyStatus}`);
   await api('/api/youtube', { method: 'DELETE' });
   check('youtube: unlink removes the stored token', !(await api('/api/youtube')).linked);

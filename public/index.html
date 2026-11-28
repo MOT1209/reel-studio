@@ -195,7 +195,7 @@
           <li><a href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noopener">Clients</a> ← Create client ← النوع <b>Desktop app</b> ← Create.</li>
           <li>انسخ <b>Client ID</b> و <b>Client secret</b> هنا، ودوس «حفظ واربط القناة».</li>
         </ol>
-        <p class="hint">⚠ جوجل بيخلّي أي فيديو بيترفع من مشروع API مش متراجع (unverified) <b>Private</b> لحد ما المشروع يعدّي مراجعة YouTube API audit. عشان تنشر Public أو Unlisted على طول، قدّم على المراجعة من <a href="https://support.google.com/youtube/contact/yt_api_form" target="_blank" rel="noopener">الفورم ده</a>، أو غيّر الخصوصية بإيدك من YouTube Studio. الحصة اليومية حوالي 6 فيديوهات لكل مشروع.</p>
+        <p class="hint">⚠ جوجل بيخلّي أي فيديو بيترفع من مشروع API مش متراجع (unverified) <b>Private</b> لحد ما المشروع يعدّي مراجعة YouTube API audit. عشان تنشر Public أو Unlisted على طول، قدّم على المراجعة من <a href="https://support.google.com/youtube/contact/yt_api_form" target="_blank" rel="noopener">الفورم ده</a>، أو غيّر الخصوصية بإيدك من YouTube Studio. حصة YouTube Data API بتختلف من مشروع Google Cloud للتاني وبتتجدد كل يوم — تقدر تشوفها أو تطلب زيادة من Cloud Console ← Quotas.</p>
       </details>
       <label>Client ID <input name="youtube.clientId" dir="ltr" autocomplete="off" placeholder="xxxx.apps.googleusercontent.com"></label>
       <label>Client secret <input name="youtube.clientSecret" dir="ltr" autocomplete="off"></label>
@@ -209,6 +209,17 @@
         </label>
         <label>Tags (مفصولة بفاصلة) <input name="youtube.tags"></label>
       </div>
+      <div class="two">
+        <label>جمهور الفيديو (YouTube بيطلبه لكل فيديو)
+          <select name="youtube.madeForKids"><option value="">اسألني كل مرة</option><option value="no">مش موجّه للأطفال</option><option value="yes">موجّه للأطفال</option></select>
+        </label>
+        <label>لغة الفيديو <input name="youtube.language" dir="ltr" placeholder="ar" maxlength="12"></label>
+      </div>
+      <div class="two">
+        <label>قائمة تشغيل (Playlist ID، اختياري) <input name="youtube.playlistId" dir="ltr" placeholder="PL…" maxlength="64"></label>
+        <label>Category ID <input name="youtube.categoryId" dir="ltr" placeholder="27" maxlength="4"></label>
+      </div>
+      <label class="row"><input type="checkbox" name="youtube.shortsTag"> زوّد ‎#shorts‎ في العنوان لما الفيديو يكون Short فعلًا (طولي أو مربع و3 دقايق أو أقل)</label>
       <label class="row"><input type="checkbox" name="youtube.autoPublish"> انشر تلقائيًا بعد ما الرندر يخلص (للمشاريع الجديدة)</label>
     </div>
 

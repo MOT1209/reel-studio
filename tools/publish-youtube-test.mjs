@@ -1,0 +1,267 @@
+// YouTube publishing against the offline mock (tools/mock-apis.mjs): OAuth with PKCE, resumable upload with
+// interruptions (503, dropped connections, expired sessions), restart in the middle of an upload, cancel, quota,
+// audience (made for kids), Shorts detection, playlist + thumbnail, and secrets never leaking.
+// Nothing is sent to Google:   node tools/publish-youtube-test.mjs
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-pubyt-'));
+const MOCK_PORT = 4393, MOCK = `http://127.0.0.1:${MOCK_PORT}`;
+Object.assign(process.env, {
+  RS_DATA_DIR: path.join(TMP, 'data'), RS_VAULT_KEY: Buffer.alloc(32, 9).toString('base64'),
+  YOUTUBE_CLIENT_ID: 'cid.apps.googleusercontent.com', YOUTUBE_CLIENT_SECRET: 'csecret-XYZ-123',
+  YT_AUTH_URL: `${MOCK}/yt/auth`, YT_TOKEN_URL: `${MOCK}/yt/token`, YT_REVOKE_URL: `${MOCK}/yt/revoke`, YT_API_URL: `${MOCK}/yt/api`, YT_UPLOAD_URL: `${MOCK}/yt/upload`,
+  YT_CHUNK_BYTES: String(256 * 1024), YT_BACKOFF_MS: '10', RS_PUBLISH_BACKOFF_MS: '20',
+});
+
+const procs = [];
+process.on('exit', () => procs.forEach((p) => { try { p.kill(); } catch {} }));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(what, fn, ms = 15000) { const t0 = Date.now(); for (;;) { const v = await fn(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('timeout: ' + what); await sleep(20); } }
+let n = 0, failed = 0;
+async function test(name, fn) { try { await fn(); n++; console.log('✔', name); } catch (e) { failed++; console.log('✖', name, '—', e.stack?.split('\n').slice(0, 3).join(' | ')); } }
+
+procs.push(spawn('node', ['tools/mock-apis.mjs'], { cwd: ROOT, env: { ...process.env, MOCK_PORT: String(MOCK_PORT) }, stdio: 'ignore' }));
+for (let i = 0; i < 100; i++) { try { await fetch(`${MOCK}/yt/_last`); break; } catch { await sleep(100); } }
+const control = (o) => fetch(`${MOCK}/yt/_control`, { method: 'POST', body: JSON.stringify(o) });
+const reset = () => fetch(`${MOCK}/yt/_reset`, { method: 'POST' });
+const stats = async () => (await fetch(`${MOCK}/yt/_stats`)).json();
+const last = async () => (await fetch(`${MOCK}/yt/_last`)).json();
+
+const YT = await import('../server/youtube.mjs');
+const P = await import('../server/pipeline.mjs');
+const Q = await import('../server/publish/queue.mjs');
+const { logFile } = await import('../server/logger.mjs');
+const { updateSettings } = await import('../server/settings.mjs');
+const J = Q.J;
+
+// a 1.3 MB "video" (6 chunks of 256 KiB)
+const video = path.join(TMP, 'v.mp4');
+fs.writeFileSync(video, Buffer.concat([Buffer.from([0, 0, 0, 0x20]), Buffer.from('ftypisom'), crypto.randomBytes(1300 * 1024)]));
+const sha1 = (f) => crypto.createHash('sha1').update(fs.readFileSync(f)).digest('hex');
+const META = { title: 'اختبار', description: 'وصف', tags: ['علوم'], categoryId: '27', language: 'ar', privacy: 'unlisted', madeForKids: false };
+const store = () => { let s = null; const st = { get: () => s, set: (v) => { s = v; }, clear: () => { s = null; } }; return st; };
+
+await test('OAuth (mock provider): PKCE consent → callback → channel linked; tokens sealed on disk; state is single-use', async () => {
+  const url = YT.startAuth('http://127.0.0.1:4301/oauth/youtube/callback');
+  assert.match(url, /code_challenge_method=S256/);
+  const hop = await fetch(url, { redirect: 'manual' });
+  const cb = new URL(hop.headers.get('location'));
+  const q = Object.fromEntries(cb.searchParams);
+  const ch = await YT.finishAuth(q);
+  assert.equal(ch.title, 'قناة تجريبية');
+  assert.ok(YT.youtubeStatus().linked);
+  const disk = fs.readFileSync(path.join(process.env.RS_DATA_DIR, 'youtube-token.json'), 'utf8');
+  assert.ok(!/mock-refresh|mock-access/.test(disk) && /enc:v1:/.test(disk));
+  await assert.rejects(YT.finishAuth(q), /انتهى|مش صحيح/);
+  await assert.rejects(YT.finishAuth({ code: 'x', state: 'forged-state' }), /انتهى|مش صحيح/, 'invalid state refused');
+  await assert.rejects(YT.finishAuth({ error: 'access_denied' }), /رفض/, 'consent denied');
+});
+
+await test('upload: chunked resumable upload, every byte once; metadata carries audience, language, privacy', async () => {
+  await reset();
+  const r = await YT.uploadVideo(video, META, { session: store() });
+  assert.match(r.videoId, /^mockVid/);
+  const l = await last();
+  assert.equal(l.sha1, sha1(video));
+  assert.equal(l.chunks, 6);
+  assert.equal(l.meta.status.selfDeclaredMadeForKids, false);
+  assert.equal(l.meta.snippet.defaultLanguage, 'ar');
+  assert.equal(l.meta.status.privacyStatus, 'unlisted');
+  const k = await YT.uploadVideo(video, { ...META, madeForKids: true, language: 'en' });
+  assert.ok(k.videoId);
+  const l2 = await last();
+  assert.equal(l2.meta.status.selfDeclaredMadeForKids, true, 'made for kids is the user\'s choice, not hard-coded');
+  assert.equal(l2.meta.snippet.defaultLanguage, 'en');
+});
+
+await test('HTTP 503 on a chunk: back off, probe, continue from the confirmed byte', async () => {
+  await reset(); await control({ failChunks: [null, { status: 503 }, { status: 500 }] });
+  const logs = [];
+  await YT.uploadVideo(video, META, { session: store(), log: (l) => logs.push(l) });
+  const l = await last(), s = await stats();
+  assert.equal(l.sha1, sha1(video));
+  assert.equal(s.sessions, 1, 'same session, no restart from zero');
+  assert.ok(s.probes >= 2, 'asked YouTube where it was');
+  assert.ok(logs.some((x) => /503/.test(x)));
+});
+
+await test('network interruption: the connection drops (before and after the server stored the chunk) → no lost or duplicated bytes', async () => {
+  await reset(); await control({ failChunks: [null, { drop: 'before' }, null, { drop: 'after' }] });
+  await YT.uploadVideo(video, META, { session: store() });
+  const l = await last(), s = await stats();
+  assert.equal(l.sha1, sha1(video));
+  assert.equal(s.dupBytes, 0, 'the probe told us what the server already had');
+  assert.equal(s.sessions, 1);
+});
+
+await test('expired session (404) mid-upload: a new session, the upload still completes', async () => {
+  await reset();
+  const st = store();
+  let n404 = 0;
+  const p = YT.uploadVideo(video, META, { session: st, onProgress: (f) => { if (f > 0.3 && !n404++) control({ expireNow: true }); } });
+  await p;
+  const l = await last(), s = await stats();
+  assert.equal(l.sha1, sha1(video));
+  assert.equal(s.sessions, 2, 'exactly one new session');
+  assert.equal(st.get(), null, 'session forgotten after success');
+});
+
+await test('resume from a saved session: only the missing bytes are sent; a stale saved session starts over', async () => {
+  await reset();
+  const st = store();
+  const ctl = new AbortController();
+  await assert.rejects(YT.uploadVideo(video, META, { session: st, signal: ctl.signal, onProgress: (f) => { if (f >= 0.5) ctl.abort(); } }));
+  const saved = st.get();
+  assert.ok(saved?.uri && saved.offset > 0, 'session URI and offset kept');
+  const before = (await stats()).chunks;
+  await YT.uploadVideo(video, META, { session: st });
+  const s = await stats(), l = await last();
+  assert.equal(s.sessions, 1, 'resumed the same session');
+  assert.ok(s.chunks - before <= 4, `only the rest was sent (${s.chunks - before} chunks)`);
+  assert.equal(l.sha1, sha1(video));
+  // a saved session older than a week (or for another file) is not reused
+  const old = { ...saved, createdAt: Date.now() - 8 * 24 * 3600e3 };
+  const st2 = store(); st2.set(old);
+  await reset();
+  await YT.uploadVideo(video, META, { session: st2 });
+  assert.equal((await stats()).sessions, 1);
+  assert.equal((await stats()).probes, 0, 'stale session not even probed');
+});
+
+await test('cancel: an aborted upload stops right away', async () => {
+  await reset(); await control({ chunkDelayMs: 60 });
+  const ctl = new AbortController();
+  const t0 = Date.now();
+  const p = YT.uploadVideo(video, META, { signal: ctl.signal });
+  setTimeout(() => ctl.abort(), 100);
+  await assert.rejects(p, (e) => e.name === 'AbortError' || /cancel|abort/i.test(e.message));
+  assert.ok(Date.now() - t0 < 2000);
+  assert.equal((await stats()).open, 1, 'the session was never completed');
+  await control({ chunkDelayMs: 0 });
+});
+
+await test('quota: a clear, current message (no hard-coded "6 videos a day"), not retried', async () => {
+  await reset(); await control({ initFail: { status: 403, reason: 'quotaExceeded' } });
+  await assert.rejects(YT.uploadVideo(video, META), (e) => e.code === 'quota' && !e.retryable && /Quotas/.test(e.message) && !/6 فيديو/.test(e.message));
+  await control({ initFail: { status: 503, reason: 'backendError' } });
+  await assert.rejects(YT.uploadVideo(video, META), (e) => e.code === 'server' && e.retryable);
+  await control({ initFail: { status: 400, reason: 'invalidTitle' } });
+  await assert.rejects(YT.uploadVideo(video, META), (e) => e.code === 'invalid_metadata' && !e.retryable);
+});
+
+await test('Shorts: decided from duration AND aspect ratio', async () => {
+  assert.ok(YT.shortsCheck({ duration: 60, width: 1080, height: 1920 }).eligible);
+  assert.ok(YT.shortsCheck({ duration: 60, width: 1080, height: 1080 }).eligible, 'square is fine');
+  assert.ok(!YT.shortsCheck({ duration: 60, width: 1920, height: 1080 }).eligible, 'landscape is not a Short');
+  assert.ok(!YT.shortsCheck({ duration: 200, width: 1080, height: 1920 }).eligible, 'over 3 minutes');
+  const base = { topic: 't', script: { title: 'عنوان', text: 'نص' }, stages: {} };
+  assert.match(YT.videoMetadata({ ...base, render: { duration: 30, width: 1080, height: 1920 } }).title, /#shorts$/);
+  assert.doesNotMatch(YT.videoMetadata({ ...base, render: { duration: 30, width: 1920, height: 1080, aspect: '16:9' } }).title, /#shorts/);
+  assert.equal(YT.videoMetadata({ ...base, render: { duration: 30, width: 1080, height: 1920 } }, { title: 'عنواني' }).title, 'عنواني', 'a title the user typed is not changed');
+});
+
+// ---- through the queue ---------------------------------------------------------------
+function renderedProject(topic) {
+  const p = P.createProject({ topic, seconds: 30, options: { publishMode: 'manual' } });
+  p.script = { title: topic, text: 'نص تجريبي', sources: [] };
+  p.stages.render.status = 'done'; p.stages.render.endedAt = new Date().toISOString();
+  p.render = { duration: 30, width: 1080, height: 1920, aspect: '9:16', fps: 30, frames: 900 };
+  fs.copyFileSync(video, path.join(P.projectDir(p.id), 'video.mp4'));
+  return p;
+}
+Q.init();
+
+await test('audience: with no "made for kids" choice the job is refused; with one it is sent as chosen', async () => {
+  updateSettings({ youtube: { madeForKids: '' } });
+  const p = renderedProject('جمهور');
+  assert.throws(() => Q.createJobs({ projectId: p.id, targets: ['youtube'] }), (e) => e.status === 400 && /أطفال/.test(e.message));
+  // auto mode: the failure is visible on a job instead of a silent skip
+  const auto = Q.createJobs({ projectId: p.id, targets: ['youtube'], mode: 'auto', onInvalid: 'fail' }).jobs[0];
+  assert.equal(auto.status, 'failed'); assert.equal(auto.error.code, 'invalid_metadata');
+  await reset();
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { madeForKids: 'yes', privacy: 'private' } } }).jobs[0];
+  await until('published', () => J.getJob(j.id).status === 'published');
+  assert.equal((await last()).meta.status.selfDeclaredMadeForKids, true);
+  updateSettings({ youtube: { madeForKids: 'no' } });
+});
+
+await test('playlist + thumbnail after the upload; a refused thumbnail is a warning, not a failure', async () => {
+  await reset();
+  const p = renderedProject('قائمة تشغيل');
+  fs.writeFileSync(path.join(P.projectDir(p.id), 'thumb.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]));
+  assert.throws(() => Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { thumbnail: '../../etc/passwd' } } }), (e) => e.status === 400, 'no paths outside the project');
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { playlistId: 'PLmock123', thumbnail: 'thumb.jpg' } } }).jobs[0];
+  await until('published', () => J.getJob(j.id).status === 'published');
+  const s = await stats();
+  assert.deepEqual(s.playlist[0], { playlistId: 'PLmock123', videoId: J.getJob(j.id).remote.id });
+  assert.equal(s.thumbs[0].type, 'image/jpeg');
+  await control({ thumbFail: true });
+  const q = renderedProject('صورة مرفوضة');
+  fs.writeFileSync(path.join(P.projectDir(q.id), 'thumb.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  const k = Q.createJobs({ projectId: q.id, targets: ['youtube'], metadata: { youtube: { thumbnail: 'thumb.png' } } }).jobs[0];
+  await until('published', () => J.getJob(k.id).status === 'published');
+  assert.ok(J.getJob(k.id).warnings.some((w) => /الصورة المصغرة/.test(w)));
+});
+
+await test('restart during an upload: the job resumes the same YouTube session after the server comes back', async () => {
+  await reset(); await control({ chunkDelayMs: 80 });
+  const p = renderedProject('إعادة تشغيل');
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'] }).jobs[0];
+  await until('half uploaded', () => J.getJob(j.id).progress >= 0.3);
+  await Q._restart(); // graceful shutdown → reload from disk → boot recovery
+  assert.ok(['recovering', 'uploading'].includes(J.getJob(j.id).status));
+  await control({ chunkDelayMs: 0 });
+  await until('published', () => J.getJob(j.id).status === 'published');
+  const s = await stats(), l = await last();
+  assert.equal(s.sessions, 1, 'no second session');
+  assert.ok(s.probes >= 1, 'resumed by asking YouTube for the offset');
+  assert.equal(l.sha1, sha1(video));
+  assert.equal(J.getJob(j.id).session, null);
+});
+
+await test('transient failures through the queue: retried with backoff until published; duplicate refused', async () => {
+  await reset(); await control({ failChunks: Array.from({ length: 7 }, () => ({ status: 503 })) }); // more than one upload attempt can absorb
+  const p = renderedProject('إعادة محاولة');
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'] }).jobs[0];
+  await until('published', () => J.getJob(j.id).status === 'published', 20000);
+  assert.ok(J.getJob(j.id).attempts >= 2, 'the queue retried after the upload gave up');
+  assert.equal((await stats()).sessions, 1, 'and resumed the same session');
+  assert.equal(Q.createJobs({ projectId: p.id, targets: ['youtube'] }).refused[0].code, 'duplicate');
+});
+
+await test('revoked consent: the job waits for the account instead of failing; linking again resumes it', async () => {
+  await reset();
+  const tokenFile = path.join(process.env.RS_DATA_DIR, 'youtube-token.json');
+  const saved = fs.readFileSync(tokenFile);
+  const { writeFileAtomic } = await import('../server/settings.mjs');
+  writeFileAtomic(tokenFile, JSON.stringify({ refresh_token: 'revoked-refresh', access_token: 'stale', expiry: 0, channel: { id: 'UCmock', title: 'قناة تجريبية' } }));
+  const p = renderedProject('صلاحية');
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'] }).jobs[0];
+  await until('awaiting account', () => J.getJob(j.id).status === 'awaiting_account');
+  assert.match(J.getJob(j.id).error.message, /اربط/);
+  fs.writeFileSync(tokenFile, saved);
+  Q.accountsChanged('youtube');
+  await until('published', () => J.getJob(j.id).status === 'published');
+});
+
+await test('secrets: session URLs and tokens never reach logs, job JSON or the API copy', async () => {
+  const disk = fs.readFileSync(path.join(process.env.RS_DATA_DIR, 'publish', 'jobs.json'), 'utf8');
+  const logs = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
+  const api = JSON.stringify(J.allJobs().map(J.publicJob));
+  for (const [where, text] of [['jobs.json', disk], ['server.log', logs], ['API', api]]) {
+    assert.ok(!/\/yt\/session\//.test(text), `${where}: no upload session URL`);
+    assert.ok(!/mock-access-|mock-refresh|csecret-XYZ/.test(text), `${where}: no token or client secret`);
+  }
+});
+
+await Q.shutdown();
+fs.rmSync(TMP, { recursive: true, force: true });
+console.log(`\n${n} YouTube publishing tests passed${failed ? `, ${failed} FAILED` : ''}`);
+process.exit(failed ? 1 : 0);

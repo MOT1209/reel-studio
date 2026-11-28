@@ -1,8 +1,11 @@
 // YouTube adapter for the publishing queue. OAuth and the Data API calls live in server/youtube.mjs.
+import fs from 'node:fs';
+import path from 'node:path';
 import { youtubeStatus, uploadVideo, videoMetadata } from '../../youtube.mjs';
 import { capabilitiesOf } from '../registry.mjs';
 
 const caps = () => capabilitiesOf('youtube');
+const THUMB_RE = /^[\w.-]{1,80}\.(jpe?g|png)$/i; // a file in the project folder, never a path
 
 export default {
   id: 'youtube',
@@ -10,19 +13,13 @@ export default {
     const s = youtubeStatus();
     return { configured: s.configured, linked: s.linked, account: s.channel ? { id: s.channel.id, name: s.channel.title, thumbnail: s.channel.thumbnail || '' } : null };
   },
-  /** Metadata from the project + the settings, then the user's overrides. */
-  prepare(project, o = {}, settings) {
-    const base = videoMetadata(project, o);
-    const m = { ...base };
-    if (typeof o.title === 'string' && o.title.trim()) m.title = o.title.trim();
-    if (typeof o.description === 'string') m.description = o.description;
-    if (Array.isArray(o.tags)) m.tags = o.tags.map((t) => String(t).trim()).filter(Boolean);
-    else if (typeof o.tags === 'string') m.tags = o.tags.split(/[,،#\n]/).map((t) => t.trim()).filter(Boolean);
-    if (o.categoryId) m.categoryId = String(o.categoryId);
-    m.privacy = caps().privacy.includes(o.privacy) ? o.privacy : base.privacy || settings?.youtube?.privacy || 'private';
+  /** Metadata from the project + the settings, then the user's overrides for this video. */
+  prepare(project, o = {}) {
+    const m = videoMetadata(project, o);
+    if (!caps().privacy.includes(m.privacy)) m.privacy = 'private';
     return m;
   },
-  validate(job) {
+  validate(job, media = {}) {
     const m = job.metadata || {}, L = caps().limits, errors = [], warnings = [];
     if (!String(m.title || '').trim()) errors.push('العنوان فاضي');
     if (String(m.title || '').length > L.titleMax) errors.push(`العنوان أطول من ${L.titleMax} حرف`);
@@ -31,11 +28,21 @@ export default {
     if (/[<>]/.test(m.description || '')) errors.push('YouTube مش بيقبل < أو > في الوصف');
     if ((m.tags || []).join(',').length > L.tagsTotalMax) errors.push(`التاجات مع بعض أطول من ${L.tagsTotalMax} حرف`);
     if (!caps().privacy.includes(m.privacy)) errors.push('الخصوصية لازم تكون private أو unlisted أو public');
+    if (typeof m.madeForKids !== 'boolean') errors.push('حدد جمهور الفيديو: موجّه للأطفال ولا لأ (YouTube بيطلبه لكل فيديو) — من الإعدادات ← يوتيوب أو من خانة النشر');
+    if (m.language && !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(m.language)) errors.push('كود اللغة مش صالح (مثال: ar أو en)');
+    if (m.playlistId && !/^[\w-]{2,64}$/.test(m.playlistId)) errors.push('رقم قائمة التشغيل مش صالح');
+    if (m.thumbnail) {
+      if (!THUMB_RE.test(m.thumbnail)) errors.push('الصورة المصغرة لازم تكون ملف JPG أو PNG من ملفات المشروع');
+      else if (media.dir && !fs.existsSync(path.join(media.dir, m.thumbnail))) errors.push(`الصورة المصغرة «${m.thumbnail}» مش موجودة في المشروع`);
+    }
+    if (m.privacy !== 'private') warnings.push('لو مشروع Google Cloud بتاعك لسه ما عدّاش مراجعة YouTube API، الفيديو هيترفع Private مهما اخترت');
+    if (m.shorts && !m.shorts.eligible && media.duration && media.duration <= 180) warnings.push(`مش هيتعلّم كـ Short: ${m.shorts.reasons.join('، ')}`);
     return { errors, warnings };
   },
   async upload(job, ctx) {
     const m = job.metadata;
-    const r = await uploadVideo(ctx.file, m, { privacy: m.privacy, signal: ctx.signal, onProgress: ctx.onProgress });
-    return { remoteId: r.videoId, url: r.url, privacy: r.privacy };
+    const thumbnailFile = m.thumbnail && THUMB_RE.test(m.thumbnail) ? path.join(path.dirname(ctx.file), path.basename(m.thumbnail)) : null;
+    const r = await uploadVideo(ctx.file, { ...m, thumbnailFile }, { privacy: m.privacy, signal: ctx.signal, onProgress: ctx.onProgress, session: ctx.session, log: ctx.log });
+    return { remoteId: r.videoId, url: r.url, privacy: r.privacy, warnings: r.warnings };
   },
 };
