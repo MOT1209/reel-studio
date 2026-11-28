@@ -608,6 +608,7 @@ function publishPanel(p) {
     <option value="review" ${mode === 'review' ? 'selected' : ''}>مراجعة — يجهّز النشر ويستنى موافقتك</option>
     <option value="auto" ${mode === 'auto' ? 'selected' : ''}>تلقائي — ينشر أول ما الرندر يخلص</option></select></label>`;
   h += '<fieldset class="pubchannels"><legend>قنوات يوتيوب (للنشر اليدوي والتلقائي والمراجعة)</legend><div id="pubChannels" class="hint">بنحمّل القنوات…</div></fieldset>';
+  h += '<details class="compat" id="pubCompatBox" open><summary>توافق الفيديو مع المنصات</summary><div id="pubCompat" class="hint">بنفحص الفيديو…</div></details>';
   h += cards.map(jobCard).join('');
   if (!jobs.length && pb.status === 'done' && pb.url) h += `<p>✔ اتنشر (${esc(pb.privacy || '')}) على «${esc(pb.channel?.title || '')}»: <a href="${esc(pb.url)}" target="_blank" rel="noopener">${esc(pb.url)}</a></p>`;
   else if (!jobs.length && pb.status === 'error' && pb.error) h += `<p class="err">${esc(pb.error)}</p>`;
@@ -620,6 +621,39 @@ function publishPanel(p) {
   const log = cards.length === 1 && cards[0].log?.length ? cards[0].log : !jobs.length ? pb.log || [] : [];
   if (log.length) h += '<div class="log">' + esc(log.join('\n')) + '</div>';
   return h + '</div>';
+}
+
+const VARIANT_OK = new Set(['aspect_mismatch', 'low_res']); // a render with the platform's preset fixes these
+const LEVEL_ICON = { ok: '✓', warning: '⚠', error: '✖' };
+/** The compatibility table: what ffprobe found in the file, checked against every platform's limits. */
+async function loadCompat(p) {
+  const box = $('#pubCompat');
+  if (!box) return;
+  if (p.stages?.render?.status !== 'done') { box.textContent = 'الفحص بيظهر بعد ما الرندر يخلص.'; return; } // a new render is on its way
+  let r;
+  try { r = await api('/api/publish/compat?project=' + encodeURIComponent(p.id)); }
+  catch (e) { box.textContent = e.message; return; }
+  if (!$('#pubCompat')) return; // the panel was rebuilt meanwhile
+  const m = r.media;
+  const head = `<p class="hint" dir="auto">${m.width || '?'}×${m.height || '?'} · ${m.duration ? m.duration.toFixed(1) + ' ث' : '?'} · ${esc((m.container || '').toUpperCase())} ${esc(m.videoCodec || '')}${m.hasAudio ? ` + ${esc(m.audioCodec || 'صوت')}` : ' · بدون صوت'} · ${(m.size / 1048576).toFixed(1)} MB${m.fps ? ` · ${Math.round(m.fps)} fps` : ''}</p>`;
+  const rows = r.platforms.map((x) => {
+    const fixable = x.issues.some((i) => VARIANT_OK.has(i.code));
+    const issues = x.issues.filter((i) => i.level !== 'info' || x.level === 'ok');
+    return `<tr data-level="${x.level}"><th scope="row"><span class="lvl lvl-${x.level}" aria-label="${x.level === 'ok' ? 'متوافق' : x.level === 'warning' ? 'تحذير' : 'مش متوافق'}">${LEVEL_ICON[x.level]}</span> ${esc(PLATFORM_NAME[x.platform] || x.name)}${x.implemented ? '' : ' <span class="hint">(النشر قريبًا)</span>'}</th>
+      <td>${issues.length ? issues.map((i) => `<div class="${i.level === 'error' ? 'err' : 'hint'}">${esc(i.message.replace(/^[^:]+:\s*/, ''))}</div>`).join('') : '<span class="hint">متوافق</span>'}
+      ${fixable ? `<button type="button" class="small" data-variant="${esc(x.platform)}">جهّز نسخة لـ ${esc(PLATFORM_NAME[x.platform] || x.name)}</button>` : ''}</td></tr>`;
+  }).join('');
+  box.className = '';
+  box.innerHTML = head + `<table class="compattable"><tbody>${rows}</tbody></table>`;
+  box.querySelectorAll('[data-variant]').forEach((b) => b.addEventListener('click', () => {
+    const name = b.textContent.replace('جهّز نسخة لـ ', '');
+    if (!confirm(`هيتعمل رندر جديد بمقاس ${name} (المشاهد بتترسم من الأول على المقاس الجديد، والصور والفيديوهات المستخدمة ممكن تتقص عشان تملا الكادر)، والفيديو الجديد هيحل محل الحالي. متأكد؟`)) return;
+    act(() => api('/api/projects/' + p.id + '/variant', { method: 'POST', body: JSON.stringify({ platform: b.dataset.variant }) }));
+  }));
+  // YouTube is the platform that publishes today: a blocking problem disables the button and says why
+  const yt = r.platforms.find((x) => x.platform === 'youtube');
+  const btn = $('#btnPublish');
+  if (btn && yt?.level === 'error') { btn.disabled = true; const h = $('#pubHint'); if (h) h.textContent = 'الفيديو مش متوافق مع YouTube — شوف جدول التوافق'; }
 }
 
 /** The channels this project publishes to: "youtube:<id>" targets, or the default channel for a plain "youtube". */
@@ -649,6 +683,7 @@ function bindPublishPanel(p) {
       jobApi(id, 'approve', { metadata: { title: f('title').value, description: f('description').value, privacy: priv, madeForKids: kidsV }, ...(when(f('when')) ? { scheduledAt: when(f('when')) } : {}) });
     }
   }));
+  loadCompat(p);
   // channel choice (saved on the project: used by the publish button and by review/auto after a render)
   loadYt().then((y) => {
     const box = $('#pubChannels');

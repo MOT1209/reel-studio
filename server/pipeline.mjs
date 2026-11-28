@@ -228,7 +228,7 @@ export function runPipeline(id, { renderApproved = false } = {}) {
       save(p);
     }
     // the publishing mode decides what happens next (manual: nothing; review: jobs wait; auto: jobs are queued)
-    if (p.stages.render.status === 'done' && (renderApproved || !renderWasDone)) Q.onRenderComplete(id);
+    if (p.stages.render.status === 'done' && (renderApproved || !renderWasDone)) Q.onRenderComplete(id).catch((e) => slog('warn', 'publishing after render failed', { project: id, err: e.message }));
   })();
   return true;
 }
@@ -534,6 +534,27 @@ export function setPublishing(id, { mode, targets } = {}) {
   return p;
 }
 export function cancelPublish(id) { return Q.cancelProjectJobs(id); }
+
+/** The render preset (server/platforms.mjs) that fits each publishing platform. */
+export const VARIANT_PRESET = { youtube: 'youtube-shorts', tiktok: 'tiktok', instagram: 'instagram-reels', facebook: 'facebook-reels' };
+/**
+ * "Make a version for <platform>": the user's explicit choice (never automatic). It sets the export preset (aspect,
+ * resolution, fps of that platform; the other export settings are kept) and renders again with the normal pipeline.
+ * The new render replaces video.mp4 — the UI asks for confirmation first.
+ */
+export async function makeVariant(id, platform) {
+  const preset = VARIANT_PRESET[platform];
+  if (!preset || !PLATFORMS[preset]) throw httpError(400, 'unknown platform');
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  if (running.has(id)) throw httpError(409, 'المشروع شغال دلوقتي — استنى لما يخلص');
+  if (Q.J.listJobs({ projectId: id }).some((j) => j.status === 'uploading')) throw httpError(409, 'فيه فيديو بيترفع من المشروع ده — استنى لما يخلص أو الغيه الأول');
+  const { aspect, resolution, fps, platform: _old, ...keep } = p.edit?.export || {};
+  await saveEdit(id, { edit: { export: { ...keep, platform: preset } } });
+  log(p, 'render', `↻ نسخة لـ ${PLATFORMS[preset].name}: ${PLATFORMS[preset].aspect} · ${PLATFORMS[preset].resolution}p`);
+  runPipeline(id);
+  return publicProject(getProject(id));
+}
 
 /** Subtitle export follows the project's trim and digit style. */
 export function subtitleOptions(p) {

@@ -7,7 +7,8 @@ import path from 'node:path';
 import { getSettings } from '../settings.mjs';
 import { log as slog, redact } from '../logger.mjs';
 import * as J from './jobs.mjs';
-import { getAdapter, capabilitiesOf } from './registry.mjs';
+import { getAdapter, capabilitiesOf, capabilities } from './registry.mjs';
+import { probeMedia, cachedProbe, checkMedia, thumbnailIssues, summarize } from './compat.mjs';
 
 export const MODES = ['manual', 'review', 'auto'];
 const err = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
@@ -121,6 +122,18 @@ async function runJob(job, ctl) {
   const project = deps.getProject(job.projectId);
   const file = project ? path.join(deps.projectDir(job.projectId), job.video?.file || 'video.mp4') : null;
   if (!file || !fs.existsSync(file)) { J.setStatus(job, 'failed', { error: { code: 'missing_video', message: 'ملف الفيديو مش موجود — اعمل رندر تاني' } }); return; }
+  // the file may have changed since the job was created (a new render): check it again before sending anything
+  try { await probeMedia(file, { signal: ctl.signal }); } catch { /* unreadable by ffprobe: the platform will judge */ }
+  if (ctl.signal.aborted) { // cancelled or shutting down while probing: nothing was sent
+    if (ctl.signal.reason === 'cancel') { if (job.session) J.setSession(job, null); J.setStatus(job, 'cancelled', { note: 'cancelled by user' }); jlog(job, '■ النشر اتلغى'); }
+    return; // shutdown: the job keeps its state and runs after the next start
+  }
+  const adapterCheck = validateJob(adapter, job, mediaOf(project));
+  if (adapterCheck.errors.length) {
+    J.setStatus(job, 'failed', { error: { code: 'incompatible', message: adapterCheck.errors.join(' · '), retryable: false }, note: 'incompatible' });
+    jlog(job, `✖ ${adapterCheck.errors.join(' · ')}`);
+    return;
+  }
   const resumed = !!job.session;
   J.setStatus(job, 'uploading', { attempts: job.attempts + 1, error: null, nextAttemptAt: null, note: resumed ? 'resume' : 'start' });
   jlog(job, `▶ ${resumed ? 'استكمال' : 'رفع'} على ${capabilitiesOf(job.platform)?.name || job.platform} «${acct.name || job.accountName || '?'}» — محاولة ${job.attempts}/${job.maxAttempts}`);
@@ -173,12 +186,59 @@ export function mediaOf(project) {
   let st = null;
   try { st = fs.statSync(file); } catch {}
   const r = project.render || {};
+  const pr = st ? cachedProbe(file) : null; // what ffprobe read in the file (see probeProject); else the render settings
   return {
     file: 'video.mp4', dir: deps.projectDir(project.id), size: st?.size || 0, exists: !!st,
-    duration: r.duration || null, width: r.width || null, height: r.height || null, aspect: r.aspect || null, codec: r.codec || 'h264', format: 'mp4',
+    duration: pr?.duration || r.duration || null, width: pr?.width || r.width || null, height: pr?.height || r.height || null, aspect: r.aspect || null,
+    codec: r.codec || 'h264', format: 'mp4', container: pr?.container || 'mp4', videoCodec: pr?.videoCodec || (r.codec === 'h265' ? 'hevc' : 'h264'),
+    audioCodec: pr ? pr.audioCodec : 'aac', hasAudio: pr ? pr.hasAudio : true, fps: pr?.fps || r.fps || null, probed: !!pr,
     renderStamp: `${project.stages?.render?.endedAt || ''}|${st ? Math.round(st.mtimeMs) : ''}|${st?.size || ''}`,
   };
 }
+
+/** Reads the rendered video (and the project's top-level images, possible thumbnails) with ffprobe; the result is cached. */
+export async function probeProject(projectId, { signal } = {}) {
+  const dir = deps.projectDir(projectId);
+  const files = [path.join(dir, 'video.mp4')];
+  try { for (const f of fs.readdirSync(dir)) if (/^[\w.-]{1,80}\.(jpe?g|png)$/i.test(f)) files.push(path.join(dir, f)); } catch {}
+  for (const f of files) {
+    if (!fs.existsSync(f)) continue;
+    try { await probeMedia(f, { signal }); } catch (e) { slog('warn', 'ffprobe failed', { project: projectId, file: path.basename(f), err: e.message }); }
+  }
+}
+
+/** Everything that decides whether a job may go: the adapter's own rules + the file's compatibility + the thumbnail. */
+function validateJob(adapter, job, media) {
+  const caps = capabilitiesOf(job.platform);
+  const v = adapter.validate(job, media);
+  const issues = checkMedia(media, caps);
+  const thumb = job.metadata?.thumbnail;
+  if (thumb && media.dir && /^[\w.-]{1,80}\.(jpe?g|png)$/i.test(thumb)) {
+    const f = path.join(media.dir, path.basename(thumb));
+    const info = cachedProbe(f);
+    if (info) issues.push(...thumbnailIssues(info, info.size, caps));
+  }
+  const c = summarize(issues);
+  const uniq = (a) => [...new Set(a)];
+  return { errors: uniq([...v.errors, ...c.errors]), warnings: uniq([...v.warnings, ...c.warnings]) };
+}
+
+/** The compatibility of a project's video with every platform (also those without an adapter yet). */
+export async function compatReport(projectId) {
+  const project = deps.getProject(projectId);
+  if (!project) throw err(404, 'project not found');
+  if (project.stages?.render?.status !== 'done' || !project.render) throw err(409, 'الرندر لسه ما خلصش');
+  await probeProject(projectId);
+  const media = mediaOf(project);
+  const platforms = Object.values(capabilities()).filter((c) => c.media && Object.keys(c.media).length).map((c) => {
+    const issues = checkMedia(media, c);
+    const level = issues.some((x) => x.level === 'error') ? 'error' : issues.some((x) => x.level === 'warning') ? 'warning' : 'ok';
+    return { platform: c.id, name: c.name, implemented: c.implemented, level, issues };
+  });
+  const { dir, ...m } = media;
+  return { media: m, platforms };
+}
+
 
 function normTargets(targets) {
   const list = Array.isArray(targets) ? targets : targets ? [targets] : [];
@@ -227,7 +287,7 @@ export function createJobs({ projectId, targets, metadata = {}, scheduledAt = nu
     if (dup && !allowDuplicate) { out.refused.push({ platform: t.platform, reason: dup.status === 'published' ? 'الفيديو ده اتنشر قبل كده على نفس الحساب' : 'فيه مهمة نشر شغالة لنفس الفيديو على نفس الحساب', code: 'duplicate', duplicateOf: dup.id }); continue; }
     const meta = adapter.prepare(project, { ...(metadata.common || {}), ...(metadata[t.platform] || {}) }, getSettings());
     const draft = { platform: t.platform, accountId, metadata: meta, video: media, scheduledAt: when };
-    const v = adapter.validate(draft, media);
+    const v = validateJob(adapter, draft, media);
     let status = mode === 'review' ? 'awaiting_review' : !acct ? 'awaiting_account' : when && Date.parse(when) > Date.now() ? 'scheduled' : 'ready';
     let error = null;
     if (v.errors.length) {
@@ -263,7 +323,7 @@ function revalidate(job) {
   const adapter = getAdapter(job.platform);
   const project = deps.getProject(job.projectId);
   if (!adapter || !project) throw err(409, 'المشروع أو المنصة مش موجودين');
-  const v = adapter.validate(job, mediaOf(project));
+  const v = validateJob(adapter, job, mediaOf(project));
   if (v.errors.length) throw err(400, v.errors.join(' · '), { errors: v.errors });
   return v.warnings;
 }
@@ -299,7 +359,7 @@ export function updateJob(id, { metadata, scheduledAt } = {}) {
   const patch = {};
   if (metadata && typeof metadata === 'object') { patch.metadata = adapter.prepare(project, { ...j.metadata, ...metadata }, getSettings()); patch.title = patch.metadata.title || j.title; }
   if (scheduledAt !== undefined) patch.scheduledAt = parseWhen(scheduledAt);
-  const v = adapter.validate({ ...j, ...patch }, mediaOf(project));
+  const v = validateJob(adapter, { ...j, ...patch }, mediaOf(project));
   if (v.errors.length) throw err(400, v.errors.join(' · '), { errors: v.errors });
   J.patchJob(j, { ...patch, warnings: v.warnings, error: j.error?.code === 'invalid_metadata' ? null : j.error });
   if (['ready', 'scheduled'].includes(j.status)) J.setStatus(j, readyStatus(j), { note: 'edited' });
@@ -316,7 +376,7 @@ export function approveJob(id, edits = {}) {
   const patch = {};
   if (edits.metadata && typeof edits.metadata === 'object') { patch.metadata = adapter.prepare(project, { ...j.metadata, ...edits.metadata }, getSettings()); patch.title = patch.metadata.title || j.title; }
   if (edits.scheduledAt !== undefined) patch.scheduledAt = parseWhen(edits.scheduledAt);
-  const v = adapter.validate({ ...j, ...patch }, mediaOf(project)); // nothing is changed if the edit is invalid
+  const v = validateJob(adapter, { ...j, ...patch }, mediaOf(project)); // nothing is changed if the edit is invalid
   if (v.errors.length) throw err(400, v.errors.join(' · '), { errors: v.errors });
   Object.assign(j, patch);
   J.setStatus(j, readyStatus(j), { warnings: v.warnings, error: null, note: 'approved' });
@@ -369,7 +429,8 @@ export function projectPublishing(p) {
 }
 
 /** Called once a render finished. Manual: nothing. Review: jobs wait for approval. Auto: jobs are queued. */
-export function onRenderComplete(projectId) {
+export async function onRenderComplete(projectId) {
+  await probeProject(projectId); // the checks read the real file
   const p = deps.getProject(projectId);
   if (!p) return { jobs: [], refused: [] };
   const { mode, targets } = projectPublishing(p);

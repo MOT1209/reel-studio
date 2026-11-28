@@ -80,6 +80,19 @@ creating a job for them is refused with a clear message until their adapter land
 | `DELETE /api/youtube/channels/:id` · `POST /api/youtube/channels/:id/default` · `DELETE /api/youtube` | unlink one channel (its token is revoked at Google) · make it the default · unlink all |
 | `PUT /api/projects/:id/options` `{ publishMode, publishTargets }` | the project's mode (`publish: true/false` still works: auto / manual) |
 
+| `GET /api/publish/compat?project=<id>` | what ffprobe reads in the rendered file (size, duration, dimensions, codecs, audio, fps) and, per platform, `ok` / `warning` / `error` with the reasons |
+| `POST /api/projects/:id/variant` `{ platform }` | renders a version for a platform with the existing pipeline (sets that platform's export preset, keeps the other export settings); replaces `video.mp4`, so the UI asks first |
+
+Compatibility (phase 5, `server/publish/compat.mjs`): every job is checked against the platform's media limits
+(`capabilities.<id>.media`: containers, video/audio codecs, size, min/max duration, aspect ratio, resolution, fps,
+audio, thumbnail) using the real file, not the render settings. Errors (unsupported format or codec, too long,
+too short, too large, Facebook Reels not 9:16) refuse the job or fail it in auto mode; warnings (aspect ratio the
+platform does not favour, no audio, low resolution, fps) are attached to the job. The file is checked again right
+before the upload, so a re-render that broke compatibility is never sent. The video is never cropped or converted
+automatically. **The media limits are the documented values as known when they were written: the platforms' docs
+hosts could not be reached from the build environment to re-check them, so confirm them before relying on them and
+correct any of them in `data/publish/capabilities.json`.**
+
 Multiple YouTube channels: every channel linked through OAuth keeps its own sealed tokens in
 `data/youtube-token.json` (`{ v: 2, default, accounts: { <channelId>: … } }`; the older single-token file is still
 read). A target is `youtube` (the default channel) or `youtube:<channelId>`; the project's `publishTargets` hold the
@@ -93,7 +106,7 @@ Modes, applied when a render finishes (`pipeline.runPipeline` → `queue.onRende
 the reason; nothing is skipped silently. YouTube requires an explicit audience choice ("made for kids") per video:
 the default lives in Settings → YouTube, and an upload without one is refused with that message.
 
-Tests (all offline): `npm run test:publish-core`, `npm run test:publish-youtube`, `npm run test:publish-modes`,
+Tests (all offline): `npm run test:publish-core`, `npm run test:publish-youtube`, `npm run test:publish-modes`, `npm run test:publish-compat`,
 plus the YouTube part of `npm run e2e`.
 
 ## 6. Roadmap
@@ -104,7 +117,7 @@ plus the YouTube part of `npm run e2e`.
 | 2 | Publishing core: registry, jobs, queue, persistence, dedupe | done (this branch) |
 | 3 | YouTube adapter: persistent resumable upload, probe, backoff, session expiry, metadata, audience, Shorts check, quota message | done (this branch) |
 | 4 | Publishing modes Manual / Review / Auto, `awaiting_account` instead of silent skips, publish panel | done (this branch) |
-| 5 | Compatibility checker (ffprobe) + render variants through the existing pipeline | next |
+| 5 | Compatibility checker (ffprobe) + render variants through the existing pipeline | done (`ccr-ff14d338-uy9aw2-compat`) |
 | 6 | TikTok adapter (Content Posting API, `FILE_UPLOAD`, status polling; unaudited apps are `SELF_ONLY`) | next |
 | 7 | Facebook Pages adapter (Facebook Login → page tokens → Reels upload) | next |
 | 8 | Instagram adapter (Facebook Login → Page-linked professional account → resumable REELS container → publish) | next |

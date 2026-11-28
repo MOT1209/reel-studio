@@ -8,6 +8,36 @@ import path from 'node:path';
 import { DATA_DIR } from '../settings.mjs';
 import { log as slog } from '../logger.mjs';
 
+// Media limits used by the compatibility checker (server/publish/compat.mjs), as documented by each platform when this
+// was written. They could NOT be re-checked against the live documentation pages from the build environment (the docs
+// hosts were unreachable), so treat them as defaults: any of them can be corrected in data/publish/capabilities.json.
+//   containers: ffprobe-derived (mp4/mov/webm/…) · videoCodecs/audioCodecs: ffprobe codec names · maxBytes · minSec/maxSec
+//   aspect: { preferred: 'W:H', required: true|false, min, max } (min/max as width/height) · resolution: { minShort, maxLong, recommended }
+//   fps: { min, max } · audio: 'recommended' | 'optional' · thumbnail: { formats, maxBytes, minWidth, recommended }
+const MEDIA = {
+  youtube: {
+    containers: ['mp4', 'mov', 'webm', 'mkv', 'avi', 'flv', '3gp'], videoCodecs: ['h264', 'hevc', 'vp8', 'vp9', 'av1', 'mpeg4', 'prores'],
+    maxBytes: 256 * 1024 ** 3, minSec: null, maxSec: null, aspect: { preferred: null }, audio: 'optional',
+    thumbnail: { formats: ['jpeg', 'png'], maxBytes: 2 * 1024 ** 2, minWidth: 640, recommended: '1280x720' },
+  },
+  tiktok: {
+    containers: ['mp4', 'webm', 'mov'], videoCodecs: ['h264', 'hevc', 'vp8', 'vp9'],
+    maxBytes: 4 * 1024 ** 3, minSec: null, maxSec: 600, // the account's own limit comes from creator_info/query (up to 10 min)
+    aspect: { preferred: '9:16' }, resolution: { minShort: 360, maxLong: 4096, recommended: '1080x1920' }, fps: { min: 23, max: 60 }, audio: 'recommended',
+  },
+  facebook: { // Reels
+    containers: ['mp4', 'mov'], videoCodecs: ['h264', 'hevc'],
+    maxBytes: null, minSec: 3, maxSec: 90, aspect: { preferred: '9:16', required: true },
+    resolution: { minShort: 540, recommended: '1080x1920' }, fps: { min: 24, max: 60 }, audio: 'recommended',
+  },
+  instagram: { // Reels
+    containers: ['mp4', 'mov'], videoCodecs: ['h264', 'hevc'], audioCodecs: ['aac'],
+    maxBytes: 300 * 1024 ** 2, minSec: 3, maxSec: 900, aspect: { preferred: '9:16', min: 0.01, max: 10 },
+    resolution: { maxLong: 1920, recommended: '1080x1920' }, fps: { min: 23, max: 60 }, audio: 'recommended',
+    thumbnail: { formats: ['jpeg'], maxBytes: 8 * 1024 ** 2, minWidth: 0, recommended: '1080x1920' },
+  },
+};
+
 const BASE = {
   youtube: {
     name: 'YouTube', accountKind: 'channel',
@@ -74,7 +104,7 @@ export function capabilities() {
   const o = overrides(), out = {};
   for (const id of new Set([...Object.keys(BASE), ...adapters.keys()])) {
     const base = BASE[id] || adapters.get(id)?.capabilities || { name: id };
-    out[id] = { ...merge(base, o[id]), id, implemented: adapters.has(id) };
+    out[id] = { ...merge({ media: MEDIA[id] || {}, ...base }, o[id]), id, implemented: adapters.has(id) };
   }
   return out;
 }
