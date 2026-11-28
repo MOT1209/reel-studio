@@ -87,17 +87,18 @@ export function createSeries(body = {}) {
   };
   // create every project first: a bad length or setting fails the whole series before anything is queued
   const projects = [];
+  let s;
   try {
     topics.forEach((topic, i) => projects.push(P.createProject({
       topic, seconds: settings.seconds, approvals: settings.approvals, voiceMode: 'tts', options: settings.options,
       series: { id, name, index: i + 1, total: topics.length },
     })));
+    s = { id, name, createdAt: new Date().toISOString(), settings, projectIds: projects.map((p) => p.id) };
+    write(s); // the series record too: if it cannot be saved, no project is left without its series
   } catch (e) {
     for (const p of projects) P.deleteProject(p.id).catch(() => {});
     throw e;
   }
-  const s = { id, name, createdAt: new Date().toISOString(), settings, projectIds: projects.map((p) => p.id) };
-  write(s);
   enqueue(s);
   return publicSeries(s);
 }
@@ -124,11 +125,15 @@ export function resumeSeries(id) {
   return { ...publicSeries(s), queued };
 }
 
-/** Stop: take the series' projects out of the queue and cancel the one running now. */
+/**
+ * Stop: take the series' projects out of the queue, cancel the one running now, and cancel any YouTube upload a
+ * project of the series still has running (an automatic publish starts after its pipeline, while the queue moves on).
+ */
 export async function stopSeries(id) {
   const s = read(id);
   if (!s) throw P.httpError(404, 'series not found');
   for (let i = queue.length - 1; i >= 0; i--) if (queue[i].seriesId === id) queue.splice(i, 1);
+  for (const pid of s.projectIds) P.cancelPublish(pid);
   if (current?.seriesId === id) await P.cancel(current.projectId);
   return publicSeries(s);
 }
