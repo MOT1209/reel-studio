@@ -2,7 +2,7 @@
 setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
-title Reel Studio v2
+title Reel Studio v3
 
 where node >nul 2>nul
 if errorlevel 1 (
