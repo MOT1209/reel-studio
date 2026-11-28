@@ -92,7 +92,16 @@ function openProject(id) {
     // don't wipe a field the user is typing in; re-render when they leave it
     const ae = document.activeElement;
     if (!first && ae && $('#stagePanel')?.contains(ae) && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && ae.type !== 'file') {
-      ae.addEventListener('blur', () => render(), { once: true });
+      ae.addEventListener('blur', (ev) => {
+        // leaving the field for a button in the panel: rebuild after that button's click (or when it is left), or
+        // the click would land on a button the rebuild already removed
+        const next = ev.relatedTarget;
+        if (next?.tagName === 'BUTTON' && $('#stagePanel')?.contains(next)) {
+          const later = () => setTimeout(() => render(), 0);
+          next.addEventListener('click', later, { once: true });
+          next.addEventListener('blur', later, { once: true });
+        } else render();
+      }, { once: true });
       loadProjects();
       return;
     }

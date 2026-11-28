@@ -222,9 +222,11 @@ async function main() {
     `${ytThumb?.videoId} · ${ytThumb?.bytes} B`);
   // a channel without phone verification: YouTube refuses the thumbnail, the video stays published, the reason is shown
   await fetch(`http://127.0.0.1:${MOCK_PORT}/yt/_control`, { method: 'POST', body: JSON.stringify({ thumbForbidden: true }) });
-  await api(`/api/projects/${p.id}/thumbnail`, { method: 'PUT', body: JSON.stringify({ choice: 1 }) });
+  const refused = await fetch(`${BASE}/api/projects/${p.id}/thumbnail`, { method: 'PUT', headers: { Origin: BASE, 'Content-Type': 'application/json' }, body: JSON.stringify({ choice: 1 }) });
+  const refusedMsg = (await refused.json()).error || '';
   const pubAfter = (await api(`/api/projects/${p.id}`)).publish;
-  check('youtube: a refused thumbnail keeps the video published and says why', pubAfter.status === 'done' && /موثّقة/.test(pubAfter.thumbnail?.error || ''), pubAfter.thumbnail?.error);
+  check('youtube: a refused thumbnail keeps the video published; the choice request reports why',
+    refused.status === 409 && /موثّقة/.test(refusedMsg) && pubAfter.status === 'done' && /موثّقة/.test(pubAfter.thumbnail?.error || ''), refusedMsg);
   await fetch(`http://127.0.0.1:${MOCK_PORT}/yt/_control`, { method: 'POST', body: JSON.stringify({ thumbForbidden: false }) });
   await api('/api/youtube', { method: 'DELETE' });
   check('youtube: unlink removes the stored token', !(await api('/api/youtube')).linked);

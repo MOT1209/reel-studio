@@ -535,7 +535,7 @@ export async function publishProject(id, { privacy } = {}) {
     });
     Object.assign(p.publish, { status: 'done', videoId: r.videoId, url: r.url, privacy: r.privacy, channel: st.channel, at: new Date().toISOString() });
     plog(p, `✔ اتنشر: ${r.url} (${r.privacy})`);
-    await applyThumbnail(p, { signal: ctl.signal });
+    await queueThumbnail(p, { signal: ctl.signal }).catch(() => {}); // a thumbnail problem never fails the publish
     notifyProject(p, 'project.published', { videoId: r.videoId, url: r.url, privacy: r.privacy, channel: st.channel?.title || null });
   } catch (e) {
     const cancelled = ctl.signal.aborted;
@@ -619,30 +619,46 @@ export async function chooseThumbnail(id, n) {
   p.thumbnails.chosen = k;
   save(p);
   if (p.publish?.status === 'done' && p.publish.videoId && youtubeStatus().linked) {
-    // one upload at a time per project, each reading the choice when it starts: the last choice is the one on YouTube
-    // a regeneration started meanwhile would make applyThumbnail skip (designs not "done"): wait for it first
-    const upload = (thumbUploads.get(id) || Promise.resolve()).then(() => thumbing.get(id)?.catch(() => {})).then(() => applyThumbnail(p));
-    const tail = upload.catch(() => {});
-    thumbUploads.set(id, tail);
-    tail.then(() => { if (thumbUploads.get(id) === tail) thumbUploads.delete(id); });
-    await upload;
+    const ok = await queueThumbnail(p);
+    if (!ok) throw httpError(409, p.publish.thumbnail?.error || 'الصورة المصغّرة ما اترفعتش');
   }
   return publicProject(p);
 }
+/**
+ * One thumbnail upload at a time per project, each reading the choice when it starts (the last choice is the one on
+ * YouTube), and each after any running regeneration (its designs are what gets uploaded). Resolves true when the
+ * chosen design is on YouTube.
+ */
+function queueThumbnail(p, opts) {
+  const id = p.id;
+  const upload = (thumbUploads.get(id) || Promise.resolve()).then(() => thumbing.get(id)?.catch(() => {})).then(() => applyThumbnail(p, opts));
+  const tail = upload.catch(() => {});
+  thumbUploads.set(id, tail);
+  tail.then(() => { if (thumbUploads.get(id) === tail) thumbUploads.delete(id); });
+  return upload;
+}
 /** Sets the chosen design on the uploaded video. A refusal is logged, never fails the publish. */
 async function applyThumbnail(p, { signal } = {}) {
+  if (!p.publish?.videoId) return false;
   const t = p.thumbnails, opt = t?.status === 'done' ? t.options?.[t.chosen ?? 0] : null;
   const file = opt && path.join(projectDir(p.id), opt.file);
-  if (!file || !fs.existsSync(file) || !p.publish?.videoId) return;
+  if (!file || !fs.existsSync(file)) {
+    // no finished designs (a regeneration failed): say so instead of reporting a choice that never reached YouTube
+    p.publish.thumbnail = { error: t?.status === 'error' ? `الصور المصغّرة فشلت: ${t.error || ''} — اعملها تاني واختار` : 'مفيش صورة مصغّرة جاهزة' };
+    plog(p, `⚠ الصورة المصغّرة ما اترفعتش: ${p.publish.thumbnail.error}`);
+    save(p);
+    return false;
+  }
   try {
     await setThumbnail(p.publish.videoId, file, { signal });
     p.publish.thumbnail = { file: opt.file, at: new Date().toISOString() };
     plog(p, `🖼 الصورة المصغّرة اترفعت (${opt.variant})`);
+    return true;
   } catch (e) {
     p.publish.thumbnail = { error: e.message };
     plog(p, `⚠ الصورة المصغّرة ما اترفعتش: ${e.message}`);
-  }
-  save(p);
+    return false;
+  } finally { save(p); }
 }
 
 export function setPublishOption(id, on) {
