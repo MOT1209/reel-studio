@@ -366,6 +366,35 @@ try {
     assert.match(await page.textContent('pre.out'), /titles/);
   });
 
+  await test('canvas: the Auto switch sets the approval, "فتح" opens the stage, a dragged node keeps its place after a reload', async () => {
+    await page.goto(`${BASE}/?p=${proj.id}#/projects`);
+    await page.waitForSelector('.gnode[data-key="voice"] [data-auto="voice"]');
+    const before = (await api(`/api/projects/${proj.id}`)).approvals.voice;
+    await page.click('.gnode[data-key="voice"] .gauto');
+    await until('approval flipped', async () => (await api(`/api/projects/${proj.id}`)).approvals.voice !== before);
+    await page.click('.gnode[data-key="voice"] .gauto');
+    await until('approval restored', async () => (await api(`/api/projects/${proj.id}`)).approvals.voice === before);
+
+    await page.click('.gnode[data-key="timing"] [data-open="timing"]');
+    await until('timing panel', async () => (await page.textContent('#stagePanel h3'))?.includes('التوقيت'));
+    assert.equal(await page.getAttribute('.gnode[data-key="timing"]', 'aria-current'), 'true');
+
+    const head = await page.$('.gnode[data-key="voice"] .gname');
+    // "فتح" scrolled the panel up: bring the node back on screen (and let the smooth scroll settle) before dragging
+    await head.scrollIntoViewIfNeeded(); await sleep(400);
+    const b = await head.boundingBox();
+    const top0 = await page.$eval('.gnode[data-key="voice"]', (e) => e.offsetTop);
+    await page.mouse.move(b.x + 4, b.y + 4); await page.mouse.down(); await page.mouse.move(b.x + 4, b.y + 124, { steps: 6 }); await page.mouse.up();
+    const top1 = await page.$eval('.gnode[data-key="voice"]', (e) => e.offsetTop);
+    assert.ok(top1 > top0 + 40, `the node moved down (${top0} → ${top1})`);
+    assert.notEqual((await page.textContent('#stagePanel h3'))?.trim(), 'الصوت', 'a drag is not a click: the voice stage was not selected');
+    await page.reload(); await page.waitForSelector('.gnode[data-key="voice"]');
+    assert.equal(await page.$eval('.gnode[data-key="voice"]', (e) => e.offsetTop), top1, 'the position is remembered');
+    await page.click('[data-greset]');
+    assert.equal(await page.$eval('.gnode[data-key="voice"]', (e) => e.offsetTop), top0, 'reset puts it back');
+    await shot('canvas');
+  });
+
   await test('no script errors anywhere during the run', async () => { assert.deepEqual(errors, []); });
 } finally {
   await browser.close();

@@ -1,7 +1,7 @@
 // Reel Studio — UI shell (vanilla JS modules, RTL Arabic). All LLM/user text is inserted escaped.
 import { $, esc, api, toast, diffHtml, act as actToast } from './ui.js';
 import { mountEditor } from './editor.js';
-import { mountGraph, STAGE_LABEL, forgetView } from './graph.js';
+import { mountGraph, STAGE_LABEL, forgetView, refreshServices } from './graph.js';
 import { mountLibrary } from './views/library.js';
 import { mountFonts } from './views/fonts.js';
 import { mountVoice } from './views/voice.js';
@@ -114,7 +114,7 @@ function openProject(id) {
   });
   es.addEventListener('progress', (ev) => {
     const pg = JSON.parse(ev.data);
-    if (pg.stage === 'publish') { const b = $('#pubBar'); if (b) b.style.width = pg.frame + '%'; return; }
+    if (pg.stage === 'publish') { const b = $('#pubBar'); if (b) b.style.width = pg.frame + '%'; graph?.setProgress(pg.frame, 'publish'); return; }
     live.progress = pg;
     const pct = (100 * live.progress.frame) / live.progress.total;
     graph?.setProgress(pct);
@@ -134,6 +134,12 @@ function selectStage(s) {
   if (selStage === 'editor' && s !== 'editor') closeEditor();
   selStage = s; userPicked = true; render();
 }
+/** a node's "فتح": select its stage and bring its panel (or the editor) into view under the canvas */
+function openStage(s) {
+  selectStage(s);
+  if (s === 'editor' && !(current && current.storyboard && current.words)) return;
+  $('#projectBody')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
 let graph = null; // the node canvas instance (kept so progress/state events patch it instead of rebuilding it)
 let shellPid = null; // which project the shell (header + canvas host + body slot) was built for
 
@@ -141,10 +147,13 @@ let shellPid = null; // which project the shell (header + canvas host + body slo
 function focusedIn(host) {
   const a = document.activeElement;
   if (!a || !host.contains(a)) return null;
+  if (a.id) return '#' + CSS.escape(a.id);
   if (a.dataset?.stage) return `.gnode[data-stage="${a.dataset.stage}"]`;
-  if (a.dataset?.wait) return `[data-wait="${a.dataset.wait}"]`;
+  if (a.dataset?.auto) return `[data-auto="${a.dataset.auto}"]`;
+  if (a.dataset?.open) return `[data-open="${a.dataset.open}"]`;
   if (a.dataset?.gz) return `[data-gz="${a.dataset.gz}"]`;
-  if (a.hasAttribute?.('data-gfit')) return '[data-gfit]';
+  if (a.dataset?.gmode) return `[data-gmode="${a.dataset.gmode}"]`;
+  for (const k of ['data-gfit', 'data-greset', 'data-gfull', 'data-gconnect', 'data-gpreview']) if (a.hasAttribute?.(k)) return `[${k}]`;
   return null;
 }
 
@@ -156,7 +165,9 @@ function refreshGraph(p) {
   // a re-mount throws the old nodes away, so put keyboard focus back on the same control afterwards
   const focus = focusedIn(host);
   graph?.destroy();
-  graph = mountGraph(host, p, { selected: selStage, onSelect: selectStage, onApproval: setApproval });
+  graph = mountGraph(host, p, { selected: selStage, onSelect: selectStage, onOpen: openStage, onApproval: setApproval, onPublishAuto: setPublishAuto,
+    onConnect: () => openSettings('youtube').catch((e) => toast(e.message, 'bad')) });
+  patchRun(p); // the run button lives in the new canvas: create it before focus goes back to it
   if (focus) host.querySelector(focus)?.focus();
 }
 
@@ -169,13 +180,12 @@ function buildShell(p) {
         <div class="sub" id="psub"></div>
       </div>
       <div class="btns">
-        <span id="runBtns"></span>
         <button class="ghost small" data-pall="auto" title="كل المراحل تكمّل لوحدها">كله تلقائي</button>
         <button class="ghost small" data-pall="wait" title="كل مرحلة تستنى موافقتك">كله بموافقتي</button>
         <button id="btnDelete" class="ghost danger">حذف</button>
       </div>
     </div>
-    <div class="panel graph-card" id="graphHost"></div>
+    <div class="graph-card" id="graphHost"></div>
     <div id="projectBody"></div>`;
   shellPid = p.id;
   graph?.destroy(); graph = null; // the old host is gone with the old markup
@@ -183,8 +193,10 @@ function buildShell(p) {
     act(() => api(`/api/projects/${current.id}/approvals`, { method: 'PUT', body: JSON.stringify(Object.fromEntries(STAGES.map((s) => [s, b.dataset.pall]))) }))));
   $('#btnDelete').addEventListener('click', async () => {
     if (!confirm('تحذف المشروع ده وكل ملفاته؟')) return;
-    await act(() => api(`/api/projects/${current.id}`, { method: 'DELETE' }));
-    forgetView(current.id);
+    const pid = current.id;
+    // a refused delete keeps the project, its canvas layout and the open view
+    if ((await act(() => api(`/api/projects/${pid}`, { method: 'DELETE' }))) === undefined) return;
+    forgetView(pid);
     closeEditor(); if (es) es.close(); current = null; shellPid = null; graph?.destroy(); graph = null;
     $('#main').innerHTML = '<div class="empty">اتحذف.</div>'; loadProjects();
   });
@@ -195,11 +207,28 @@ function patchShell(p) {
   if (title) title.textContent = p.script?.title || p.topic;
   const sub = $('#psub');
   if (sub) sub.innerHTML = `${esc(p.topic)} · ${p.seconds === 'auto' ? 'مدة أوتو' : p.seconds >= 90 ? Math.round(p.seconds / 60) + ' دقيقة' : p.seconds + ' ثانية'}${p.chapters?.length ? ` · ${p.chapters.length} فصول (${p.chapterProgress?.done || 0} خلصوا)` : ''} · ${p.voiceMode === 'upload' ? 'صوت مرفوع' : 'ElevenLabs'} · <span class="mono">${esc(p.id)}</span>`;
-  const btns = $('#runBtns');
-  if (btns) { btns.innerHTML = runBtns(p); bindRunBtns(p); }
+}
+/** ▶ run / ■ cancel live in the canvas' top bar (the slot is re-created when the canvas remounts) */
+function patchRun(p) {
+  const slot = document.querySelector('#graphHost [data-grun]');
+  if (!slot) return;
+  const html = runBtns(p);
+  if (slot.dataset.h === html) return; // unchanged: keep the button (and its keyboard focus)
+  slot.dataset.h = html; slot.innerHTML = html; bindRunBtns(p);
+}
+// a canvas switch shows the new value at once; if the server refuses it, put the switch back to the saved value
+async function canvasWrite(req) {
+  const r = await act(req);
+  if (r === undefined) graph?.resync();
+  return r;
+}
+function setPublishAuto(on) {
+  const pid = current.id;
+  return canvasWrite(() => api(`/api/projects/${pid}/options`, { method: 'PUT', body: JSON.stringify({ publish: on }) }));
 }
 function setApproval(stage, wait) {
-  return act(() => api(`/api/projects/${current.id}/approvals`, { method: 'PUT', body: JSON.stringify({ [stage]: wait ? 'wait' : 'auto' }) }));
+  const pid = current.id;
+  return canvasWrite(() => api(`/api/projects/${pid}/approvals`, { method: 'PUT', body: JSON.stringify({ [stage]: wait ? 'wait' : 'auto' }) }));
 }
 
 function render() {
@@ -207,12 +236,13 @@ function render() {
   if (!p) return;
   // the editor keeps its own state (and its preview iframe): only refresh the chrome around it
   if (selStage === 'editor' && editor?.pid === p.id && $('#editorHost')) {
-    patchShell(p); refreshGraph(p);
+    patchShell(p); refreshGraph(p); patchRun(p);
     return;
   }
   if (shellPid !== p.id || !$('#phead')) buildShell(p);
   patchShell(p);
   refreshGraph(p);
+  patchRun(p);
   const layout = document.querySelector('.layout');
   if (selStage === 'editor') {
     layout?.classList.add('wide-editor'); // the editor needs the full width
@@ -232,7 +262,8 @@ function render() {
     renderStagePanel();
   }
 }
-const runBtns = (p) => (p.running ? `<button id="btnCancel" class="danger">■ إلغاء (${STAGE_AR[p.running]})</button>` : `<button id="btnRun" class="primary">▶ كمّل</button>`);
+const runBtns = (p) => (p.running ? `<button type="button" id="btnCancel" class="danger">■ إلغاء (${STAGE_AR[p.running]})</button>`
+  : `<button type="button" id="btnRun" class="primary">▶ ${STAGES.every((s) => (p.stages[s]?.status || 'idle') === 'idle') ? 'تشغيل' : 'كمّل'}</button>`);
 function bindRunBtns(p) {
   $('#btnRun')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/run`, { method: 'POST' })));
   $('#btnCancel')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/cancel`, { method: 'POST' })));
@@ -483,6 +514,13 @@ async function openSettings(tab = 'keys') {
   loadYt();
   loadStyle().catch((e) => { $('#settingsErr').textContent = e.message; });
 }
+// a key saved or YouTube linked in the dialog changes the canvas' service dots and publish node
+dlg.addEventListener('close', () => { refreshServices(); if (current && graph) { graph.destroy(); graph = null; refreshGraph(current); patchRun(current); } });
+// the rail's "جديد": open the projects view and put the cursor in the new-reel topic
+$('#railNew')?.addEventListener('click', () => {
+  if (!location.hash.startsWith('#/projects')) location.hash = '#/projects';
+  setTimeout(() => { const t = $('#topic'); t?.scrollIntoView({ block: 'center' }); t?.focus(); }, 0);
+});
 field('audio.sfxVolume').addEventListener('input', (e) => { $('#sfxVal').textContent = Math.round(e.target.value * 100) + '%'; });
 $('#btnSettings').addEventListener('click', () => openSettings().catch((e) => alert(e.message)));
 

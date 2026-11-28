@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { run, FFMPEG, FFPROBE, trackChild } from '../proc.mjs';
 import { writeFileAtomic } from '../settings.mjs';
-import { isHold, segLen } from '../timeline.mjs';
+import { isHold } from '../timeline.mjs';
 
 // ---- SFX synthesis ------------------------------------------------------------
 const SR = 48000;
