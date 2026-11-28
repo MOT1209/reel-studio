@@ -251,6 +251,93 @@ await test('revoked consent: the job waits for the account instead of failing; l
   await until('published', () => J.getJob(j.id).status === 'published');
 });
 
+async function linkChannel(channel) {
+  await control({ nextChannel: channel });
+  const hop = await fetch(YT.startAuth('http://127.0.0.1:4301/oauth/youtube/callback'), { redirect: 'manual' });
+  return YT.finishAuth(Object.fromEntries(new URL(hop.headers.get('location')).searchParams));
+}
+
+await test('channels: a second and third channel are linked next to the first; the first stays the default', async () => {
+  await linkChannel({ id: 'UCtwo', title: 'القناة التانية' });
+  await linkChannel({ id: 'UCthree', title: 'القناة التالتة' });
+  const st = YT.youtubeStatus();
+  assert.deepEqual(st.channels.map((c) => c.id).sort(), ['UCmock', 'UCthree', 'UCtwo']);
+  assert.equal(st.channel.id, 'UCmock', 'default unchanged');
+  assert.equal(st.channels.filter((c) => c.default).length, 1);
+  assert.ok(!JSON.stringify(st).includes('mock-refresh'), 'no tokens in the status');
+  const disk = fs.readFileSync(path.join(process.env.RS_DATA_DIR, 'youtube-token.json'), 'utf8');
+  assert.ok(!/mock-refresh|mock-access/.test(disk), 'every channel\'s tokens sealed');
+  // linking the same channel again replaces its tokens, it does not add a copy
+  await linkChannel({ id: 'UCtwo', title: 'القناة التانية' });
+  assert.equal(YT.youtubeStatus().channels.length, 3);
+});
+
+await test('channels: each job uploads with its own channel\'s token; one render goes to several channels (no duplicate refusal)', async () => {
+  await reset();
+  const p = renderedProject('قنوات كتير');
+  const r = Q.createJobs({ projectId: p.id, targets: ['youtube:UCtwo', 'youtube:UCthree', 'youtube'] });
+  assert.equal(r.jobs.length, 3, JSON.stringify(r.refused));
+  assert.deepEqual(r.jobs.map((j) => j.accountId).sort(), ['UCmock', 'UCthree', 'UCtwo']);
+  assert.equal(r.jobs.find((j) => j.accountId === 'UCtwo').accountName, 'القناة التانية');
+  for (const j of r.jobs) await until(`published ${j.accountId}`, () => J.getJob(j.id).status === 'published');
+  assert.equal((await stats()).sessions, 3, 'one upload per channel (the next test checks which channel receives it)');
+  assert.equal(Q.createJobs({ projectId: p.id, targets: ['youtube:UCtwo'] }).refused[0].code, 'duplicate', 'the same channel twice is still refused');
+  assert.throws(() => Q.createJobs({ projectId: p.id, targets: ['youtube:../../x'] }), (e) => e.status === 400, 'a bad channel id is not a target');
+});
+
+await test('channels: the upload really goes to the chosen channel', async () => {
+  await reset();
+  const q = renderedProject('قناة محددة');
+  const j = Q.createJobs({ projectId: q.id, targets: ['youtube:UCthree'] }).jobs[0];
+  await until('published', () => J.getJob(j.id).status === 'published');
+  assert.equal((await last()).channel, 'UCthree');
+  const k = Q.createJobs({ projectId: q.id, targets: ['youtube'] }).jobs[0];
+  await until('published', () => J.getJob(k.id).status === 'published');
+  assert.equal((await last()).channel, 'UCmock', 'no channel named → the default one');
+});
+
+await test('channels: change the default; unlink one channel (revoked at Google), the others stay linked', async () => {
+  YT.setDefaultChannel('UCtwo');
+  assert.equal(YT.youtubeStatus().channel.id, 'UCtwo');
+  assert.throws(() => YT.setDefaultChannel('UCnope'), (e) => e.status === 404);
+  await reset();
+  await YT.unlinkYoutube('UCthree');
+  const st = YT.youtubeStatus();
+  assert.deepEqual(st.channels.map((c) => c.id).sort(), ['UCmock', 'UCtwo']);
+  assert.deepEqual((await stats()).revoked, ['mock-refresh-UCthree']);
+  await assert.rejects(YT.unlinkYoutube('UCthree'), (e) => e.status === 404);
+  // unlinking the default makes another channel the default
+  await YT.unlinkYoutube('UCtwo');
+  assert.equal(YT.youtubeStatus().channel.id, 'UCmock');
+});
+
+await test('channels: a job for an unlinked channel waits for it (other channels do not take it); linking it again starts it', async () => {
+  await reset();
+  const p = renderedProject('قناة اتفكت');
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube:UCtwo'] }).jobs[0];
+  assert.equal(j.status, 'awaiting_account');
+  assert.equal(Q.accountsChanged('youtube'), 0, 'UCmock is linked, but it is not the job\'s channel');
+  await linkChannel({ id: 'UCtwo', title: 'القناة التانية' });
+  assert.equal(Q.accountsChanged('youtube'), 1);
+  await until('published', () => J.getJob(j.id).status === 'published');
+  assert.equal((await last()).channel, 'UCtwo');
+});
+
+await test('channels: a token revoked for one channel unlinks only that channel', async () => {
+  await reset();
+  await linkChannel({ id: 'UCfour', title: 'القناة الرابعة' });
+  await fetch(`${MOCK}/yt/revoke?token=mock-refresh-UCfour`, { method: 'POST' }); // revoked from the Google account page
+  // force a refresh: expire the cached access token of UCfour
+  const file = path.join(process.env.RS_DATA_DIR, 'youtube-token.json');
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8')); raw.accounts.UCfour.expiry = 0; fs.writeFileSync(file, JSON.stringify(raw));
+  const p = renderedProject('صلاحية قناة');
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube:UCfour'] }).jobs[0];
+  await until('awaiting account', () => J.getJob(j.id).status === 'awaiting_account');
+  const ids = YT.youtubeStatus().channels.map((c) => c.id).sort();
+  assert.deepEqual(ids, ['UCmock', 'UCtwo']);
+  await Q.cancelJob(j.id);
+});
+
 await test('secrets: session URLs and tokens never reach logs, job JSON or the API copy', async () => {
   const disk = fs.readFileSync(path.join(process.env.RS_DATA_DIR, 'publish', 'jobs.json'), 'utf8');
   const logs = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';

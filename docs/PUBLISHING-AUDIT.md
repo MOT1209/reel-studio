@@ -75,8 +75,17 @@ creating a job for them is refused with a clear message until their adapter land
 | `POST /api/publish/jobs` `{ projectId, platforms, metadata: { common, <platform> }, scheduledAt, mode: manual\|review, allowDuplicate }` | creates one job per platform; refused platforms come back in `refused` with a reason |
 | `GET/PATCH /api/publish/jobs/:id` `{ metadata, scheduledAt }` | read / edit a job that is not uploading or finished |
 | `POST /api/publish/jobs/:id/{cancel,retry,approve,reject,duplicate}` | job actions (`approve` takes the same edits as PATCH) |
-| `POST /api/projects/:id/publish` `{ privacy, metadata, scheduledAt, allowDuplicate }` | the render panel's button: a manual YouTube job |
+| `POST /api/projects/:id/publish` `{ privacy, channels, metadata, scheduledAt, allowDuplicate }` | the render panel's button: one manual YouTube job per channel in `channels` (none = the default channel) |
+| `GET /api/youtube` | linked channels (`channels`, each with `default`), and the default one as `channel` |
+| `DELETE /api/youtube/channels/:id` · `POST /api/youtube/channels/:id/default` · `DELETE /api/youtube` | unlink one channel (its token is revoked at Google) · make it the default · unlink all |
 | `PUT /api/projects/:id/options` `{ publishMode, publishTargets }` | the project's mode (`publish: true/false` still works: auto / manual) |
+
+Multiple YouTube channels: every channel linked through OAuth keeps its own sealed tokens in
+`data/youtube-token.json` (`{ v: 2, default, accounts: { <channelId>: … } }`; the older single-token file is still
+read). A target is `youtube` (the default channel) or `youtube:<channelId>`; the project's `publishTargets` hold the
+channels chosen in the publish panel, so review and auto use them too. The same render may go to several channels
+(the duplicate key includes the channel). A job for a channel that is not linked waits in `awaiting_account`; a
+revoked token unlinks only that channel.
 
 Modes, applied when a render finishes (`pipeline.runPipeline` → `queue.onRenderComplete`):
 **manual** creates nothing; **review** creates jobs in `awaiting_review` (nothing is uploaded until approved);

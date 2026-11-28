@@ -9,9 +9,11 @@ const THUMB_RE = /^[\w.-]{1,80}\.(jpe?g|png)$/i; // a file in the project folder
 
 export default {
   id: 'youtube',
+  /** account = the default channel; accounts = every linked channel (a job names the one it publishes to). */
   status() {
     const s = youtubeStatus();
-    return { configured: s.configured, linked: s.linked, account: s.channel ? { id: s.channel.id, name: s.channel.title, thumbnail: s.channel.thumbnail || '' } : null };
+    const acc = (c) => ({ id: c.id, name: c.title, thumbnail: c.thumbnail || '', default: !!c.default });
+    return { configured: s.configured, linked: s.linked, account: s.channel ? acc({ ...s.channel, default: true }) : null, accounts: (s.channels || []).map(acc) };
   },
   /** Metadata from the project + the settings, then the user's overrides for this video. */
   prepare(project, o = {}) {
@@ -42,7 +44,7 @@ export default {
   async upload(job, ctx) {
     const m = job.metadata;
     const thumbnailFile = m.thumbnail && THUMB_RE.test(m.thumbnail) ? path.join(path.dirname(ctx.file), path.basename(m.thumbnail)) : null;
-    const r = await uploadVideo(ctx.file, { ...m, thumbnailFile }, { privacy: m.privacy, signal: ctx.signal, onProgress: ctx.onProgress, session: ctx.session, log: ctx.log });
+    const r = await uploadVideo(ctx.file, { ...m, thumbnailFile }, { privacy: m.privacy, signal: ctx.signal, onProgress: ctx.onProgress, session: ctx.session, log: ctx.log, channelId: job.accountId });
     return { remoteId: r.videoId, url: r.url, privacy: r.privacy, warnings: r.warnings };
   },
 };

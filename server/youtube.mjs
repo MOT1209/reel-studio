@@ -1,5 +1,5 @@
 // YouTube publishing: OAuth 2.0 (loopback redirect + PKCE) and resumable uploads (YouTube Data API v3).
-// Tokens live only in data/youtube-token.json and never reach the browser.
+// Tokens (one set per linked channel) live only in data/youtube-token.json and never reach the browser.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -20,18 +20,44 @@ const pending = new Map(); // state → { verifier, redirectUri, at }
 
 const b64url = (buf) => buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const TOKEN_KEYS = ['refresh_token', 'access_token'];
-function readToken() {
-  let t;
-  try { t = JSON.parse(fs.readFileSync(TOKEN_FILE, 'utf8')); } catch { return null; }
-  for (const k of TOKEN_KEYS) if (t[k]) t[k] = unseal(DATA_DIR, t[k], `youtube ${k}`) || undefined;
-  addSecret(t.refresh_token); addSecret(t.access_token);
-  return t;
+const LEGACY_ID = '_legacy'; // a single-channel token from before multi-channel support, whose channel id is unknown
+
+// ---- linked channels ------------------------------------------------------------------
+// data/youtube-token.json: { v: 2, default: <channel id>, accounts: { <channel id>: { refresh_token, access_token,
+// expiry, scope, channel: { id, title, thumbnail } } } }, each token sealed by the vault. The older single-token layout
+// ({ refresh_token, …, channel }) is read as one account and rewritten in the new layout on the next change.
+function readStore() {
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(TOKEN_FILE, 'utf8')); } catch { return { default: null, accounts: {} }; }
+  const accounts = {};
+  const entries = raw?.v === 2 ? Object.entries(raw.accounts || {}) : raw?.refresh_token ? [[raw.channel?.id || LEGACY_ID, raw]] : [];
+  for (const [id, t0] of entries) {
+    const t = { ...t0 };
+    for (const k of TOKEN_KEYS) if (t[k]) t[k] = unseal(DATA_DIR, t[k], `youtube ${k}`) || undefined;
+    if (!t.refresh_token) continue; // unreadable (tampered / other machine): treated as not linked
+    addSecret(t.refresh_token); addSecret(t.access_token);
+    accounts[id] = t;
+  }
+  const def = raw?.v === 2 ? raw.default : Object.keys(accounts)[0];
+  return { default: accounts[def] ? def : Object.keys(accounts)[0] || null, accounts };
 }
-function writeToken(t) {
-  addSecret(t.refresh_token); addSecret(t.access_token); // never logged
-  const out = { ...t };
-  for (const k of TOKEN_KEYS) if (out[k]) out[k] = seal(DATA_DIR, out[k]); // encrypted at rest
-  writeFileAtomic(TOKEN_FILE, JSON.stringify(out, null, 1), { mode: 0o600 });
+function writeStore(store) {
+  const accounts = {};
+  for (const [id, t] of Object.entries(store.accounts)) {
+    addSecret(t.refresh_token); addSecret(t.access_token); // never logged
+    const out = { ...t };
+    for (const k of TOKEN_KEYS) if (out[k]) out[k] = seal(DATA_DIR, out[k]); // encrypted at rest
+    accounts[id] = out;
+  }
+  if (!Object.keys(accounts).length) { fs.rmSync(TOKEN_FILE, { force: true }); return; }
+  const def = accounts[store.default] ? store.default : Object.keys(accounts)[0];
+  writeFileAtomic(TOKEN_FILE, JSON.stringify({ v: 2, default: def, accounts }, null, 1), { mode: 0o600 });
+}
+const channelOf = (id, t) => ({ id: t.channel?.id || id, title: t.channel?.title || (id === LEGACY_ID ? 'قناتك' : id), thumbnail: t.channel?.thumbnail || '' });
+/** The account for a channel id (the default one when none is given). */
+function accountFor(store, channelId) {
+  const id = channelId || store.default;
+  return id && store.accounts[id] ? { id, t: store.accounts[id] } : null;
 }
 
 function creds() {
@@ -40,11 +66,13 @@ function creds() {
   return { clientId, clientSecret };
 }
 
-/** Public status for the UI (no tokens). */
+/** Public status for the UI (no tokens): every linked channel, and the default one as `channel` (older callers). */
 export function youtubeStatus() {
-  const t = readToken();
+  const store = readStore();
   const { clientId, clientSecret } = getSettings().youtube;
-  return { configured: !!(clientId && clientSecret), linked: !!t?.refresh_token, channel: t?.channel || null };
+  const channels = Object.entries(store.accounts).map(([id, t]) => ({ ...channelOf(id, t), default: id === store.default }));
+  const def = channels.find((c) => c.default) || null;
+  return { configured: !!(clientId && clientSecret), linked: channels.length > 0, channel: def ? { id: def.id, title: def.title, thumbnail: def.thumbnail } : null, channels };
 }
 
 /** Step 1: URL of Google's consent screen. redirectUri must be this server's /oauth/youtube/callback. */
@@ -55,14 +83,15 @@ export function startAuth(redirectUri) {
   const verifier = b64url(crypto.randomBytes(48));
   pending.set(state, { verifier, redirectUri, at: Date.now() });
   const q = new URLSearchParams({
+    // select_account: linking "another channel" lets the user pick another Google account or brand account
     client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: SCOPES.join(' '),
-    access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true', state,
+    access_type: 'offline', prompt: 'consent select_account', include_granted_scopes: 'true', state,
     code_challenge: b64url(crypto.createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256',
   });
   return `${URLS().auth}?${q}`;
 }
 
-/** Step 2: exchange the code, store the refresh token, read the channel. */
+/** Step 2: exchange the code, read the channel, store its tokens. Linking a channel again replaces its tokens. */
 export async function finishAuth({ code, state, error }) {
   if (error) throw new Error(`Google رفض الربط: ${error}`);
   const p = pending.get(state);
@@ -75,13 +104,17 @@ export async function finishAuth({ code, state, error }) {
   });
   const j = await res.json().catch(() => ({}));
   if (!res.ok || !j.access_token) throw new Error(`token exchange failed: ${j.error_description || j.error || res.status}`);
-  const old = readToken();
-  const tok = { refresh_token: j.refresh_token || old?.refresh_token, access_token: j.access_token, expiry: Date.now() + (j.expires_in || 3600) * 1000 - 60e3, scope: j.scope };
+  addSecret(j.access_token); addSecret(j.refresh_token);
+  const channel = await fetchChannel(j.access_token);
+  const store = readStore();
+  const old = store.accounts[channel.id] || (store.accounts[LEGACY_ID] && Object.keys(store.accounts).length === 1 ? store.accounts[LEGACY_ID] : null);
+  const tok = { refresh_token: j.refresh_token || old?.refresh_token, access_token: j.access_token, expiry: Date.now() + (j.expires_in || 3600) * 1000 - 60e3, scope: j.scope, channel, linkedAt: new Date().toISOString() };
   if (!tok.refresh_token) throw new Error('Google ما رجّعش refresh token — شيل صلاحية التطبيق من حسابك وجرب تاني');
-  writeToken(tok);
-  tok.channel = await fetchChannel(tok.access_token);
-  writeToken(tok);
-  return tok.channel;
+  if (store.accounts[LEGACY_ID] && old === store.accounts[LEGACY_ID]) delete store.accounts[LEGACY_ID]; // the old token now has a channel id
+  store.accounts[channel.id] = tok;
+  if (!store.default || !store.accounts[store.default]) store.default = channel.id;
+  writeStore(store);
+  return channel;
 }
 
 async function fetchChannel(accessToken) {
@@ -93,10 +126,14 @@ async function fetchChannel(accessToken) {
   return { id: c.id, title: c.snippet?.title, thumbnail: c.snippet?.thumbnails?.default?.url || '' };
 }
 
-/** A valid access token. force=true skips the cached one (after the API answered 401). */
-async function accessToken({ force = false } = {}) {
-  const t = readToken();
-  if (!t?.refresh_token) throw Object.assign(new Error('القناة مش مربوطة — اربطها من الإعدادات ← يوتيوب'), { status: 409, code: 'auth' });
+/** A valid access token for a channel (the default one if none). force=true skips the cached one (after a 401). */
+async function accessToken({ force = false, channelId = null } = {}) {
+  const store = readStore();
+  const acc = accountFor(store, channelId);
+  if (!acc) {
+    throw Object.assign(new Error(channelId && Object.keys(store.accounts).length ? 'القناة دي مش مربوطة (أو اتفك ربطها) — اربطها من الإعدادات ← يوتيوب' : 'القناة مش مربوطة — اربطها من الإعدادات ← يوتيوب'), { status: 409, code: 'auth' });
+  }
+  const t = acc.t;
   if (!force && t.access_token && Date.now() < t.expiry) return t.access_token;
   const { clientId, clientSecret } = creds();
   let res;
@@ -108,19 +145,40 @@ async function accessToken({ force = false } = {}) {
   } catch (e) { throw Object.assign(new Error(`مش قادر أوصل لـ Google لتجديد الصلاحية: ${e.message}`), { code: 'network', retryable: true }); }
   const j = await res.json().catch(() => ({}));
   if (!res.ok) {
-    // revoked or expired consent: the user has to link again (the queue waits for it instead of failing)
-    if (j.error === 'invalid_grant') { fs.rmSync(TOKEN_FILE, { force: true }); throw Object.assign(new Error('صلاحية الربط انتهت أو اتسحبت — اربط القناة تاني'), { code: 'auth' }); }
+    // revoked or expired consent: only this channel is unlinked; the queue waits for it to be linked again
+    if (j.error === 'invalid_grant') {
+      const s2 = readStore(); delete s2.accounts[acc.id]; writeStore(s2);
+      throw Object.assign(new Error(`صلاحية الربط بقناة «${channelOf(acc.id, t).title}» انتهت أو اتسحبت — اربط القناة تاني`), { code: 'auth' });
+    }
     throw Object.assign(new Error(`token refresh failed: ${j.error_description || j.error || res.status}`), { code: res.status >= 500 ? 'server' : 'auth', retryable: res.status >= 500 });
   }
-  t.access_token = j.access_token; t.expiry = Date.now() + (j.expires_in || 3600) * 1000 - 60e3;
-  writeToken(t);
-  return t.access_token;
+  addSecret(j.access_token);
+  const s2 = readStore();
+  if (s2.accounts[acc.id]) { s2.accounts[acc.id].access_token = j.access_token; s2.accounts[acc.id].expiry = Date.now() + (j.expires_in || 3600) * 1000 - 60e3; writeStore(s2); }
+  return j.access_token;
 }
 
-export async function unlinkYoutube() {
-  const t = readToken();
-  if (t?.refresh_token) await fetch(`${URLS().revoke}?token=${encodeURIComponent(t.refresh_token)}`, { method: 'POST' }).catch(() => {});
-  fs.rmSync(TOKEN_FILE, { force: true });
+/** Unlinks one channel, or every channel when none is given. The refresh token is revoked at Google. */
+export async function unlinkYoutube(channelId = null) {
+  const store = readStore();
+  const ids = channelId ? [channelId] : Object.keys(store.accounts);
+  if (channelId && !store.accounts[channelId]) throw Object.assign(new Error('القناة دي مش مربوطة'), { status: 404 });
+  for (const id of ids) {
+    const rt = store.accounts[id]?.refresh_token;
+    delete store.accounts[id];
+    // the same grant can back two entries (re-linked under another id): revoke only when nothing else uses it
+    if (rt && !Object.values(store.accounts).some((t) => t.refresh_token === rt)) await fetch(`${URLS().revoke}?token=${encodeURIComponent(rt)}`, { method: 'POST' }).catch(() => {});
+  }
+  writeStore(store);
+}
+
+/** The channel used when a publish does not name one. */
+export function setDefaultChannel(channelId) {
+  const store = readStore();
+  if (!store.accounts[channelId]) throw Object.assign(new Error('القناة دي مش مربوطة'), { status: 404 });
+  store.default = channelId;
+  writeStore(store);
+  return youtubeStatus();
 }
 
 // ---- metadata -----------------------------------------------------------------------
@@ -200,10 +258,10 @@ const memorySession = () => { let s = null; return { get: () => s, set: (v) => {
  *  - network errors, 5xx and 429 are retried with exponential backoff after asking YouTube how much it has (status probe);
  *    an expired session (404/410) starts a new one; other errors are thrown with a code (see ytError).
  */
-export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'private', signal, onProgress = () => {}, session = memorySession(), log = () => {} } = {}) {
+export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'private', signal, onProgress = () => {}, session = memorySession(), log = () => {}, channelId = null } = {}) {
   const st = fs.statSync(file);
   const size = st.size;
-  let token = await accessToken();
+  let token = await accessToken({ channelId });
   const authed = (h = {}) => ({ Authorization: `Bearer ${token}`, ...h });
 
   async function startSession() {
@@ -216,7 +274,7 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
       headers: authed({ 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': 'video/mp4', 'X-Upload-Content-Length': String(size) }), body,
     });
     let res = await send();
-    if (res.status === 401) { token = await accessToken({ force: true }); res = await send(); } // revoked before expiry
+    if (res.status === 401) { token = await accessToken({ force: true, channelId }); res = await send(); } // revoked before expiry
     if (!res.ok) throw await errorFrom(res, 'YouTube upload init');
     const uri = res.headers.get('location');
     if (!uri) throw ytError('YouTube ما رجّعش رابط جلسة الرفع', { code: 'server', retryable: true });
@@ -236,7 +294,7 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
     if (res.status === 308) { const r = res.headers.get('range'); return { offset: r ? Number(r.split('-')[1]) + 1 : 0 }; }
     if (res.ok) return { complete: await done(res) };
     if (res.status === 404 || res.status === 410) return { expired: true };
-    if (res.status === 401) { token = await accessToken({ force: true }); return probe(s); }
+    if (res.status === 401) { token = await accessToken({ force: true, channelId }); return probe(s); }
     throw await errorFrom(res, 'YouTube upload status');
   }
 
@@ -283,7 +341,7 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
       if (res && res.status === 401) {
         // the cached token was revoked early: refresh once; a second 401 in a row is a real failure
         if (++authRetries > 1) throw ytError('YouTube رفض الصلاحية (401) — اربط القناة تاني', { code: 'auth', status: 401 });
-        token = await accessToken({ force: true });
+        token = await accessToken({ force: true, channelId });
         continue;
       }
       if (res && (res.status === 404 || res.status === 410)) { // the session expired: a new one, from byte 0

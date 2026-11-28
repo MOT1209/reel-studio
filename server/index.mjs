@@ -5,7 +5,7 @@ import path from 'node:path';
 import { ROOT, getSettings, getPublicSettings, updateSettings, deleteSecret, resolveFonts } from './settings.mjs';
 import { listVoices, testLlm, testElevenLabs, testDeepgram, testOpenAITts } from './apis.mjs';
 import { STYLE_FILE, EXAMPLES_DIR, readExamples } from './text.mjs';
-import { youtubeStatus, startAuth, finishAuth, unlinkYoutube } from './youtube.mjs';
+import { youtubeStatus, startAuth, finishAuth, unlinkYoutube, setDefaultChannel } from './youtube.mjs';
 
 const TESTS = { llm: testLlm, elevenlabs: testElevenLabs, deepgram: testDeepgram, openaiTts: testOpenAITts };
 import { iconLicenses } from './icons.mjs';
@@ -196,8 +196,13 @@ async function route(req, res) {
       }
     }
     if (a === 'youtube') {
-      if (m === 'GET') return json(res, 200, youtubeStatus());
-      if (m === 'DELETE') { await unlinkYoutube(); return json(res, 200, youtubeStatus()); }
+      if (!id && m === 'GET') return json(res, 200, youtubeStatus());
+      if (!id && m === 'DELETE') { await unlinkYoutube(); return json(res, 200, youtubeStatus()); } // every channel
+      // one channel: DELETE /api/youtube/channels/<id> · POST /api/youtube/channels/<id>/default
+      if (id === 'channels' && b && /^[\w-]{1,64}$/.test(b)) {
+        if (!stage && m === 'DELETE') { await unlinkYoutube(b); return json(res, 200, youtubeStatus()); }
+        if (stage === 'default' && m === 'POST') return json(res, 200, setDefaultChannel(b));
+      }
     }
     if (a === 'icons' && id === 'licenses') return json(res, 200, iconLicenses());
     // ---- fonts -------------------------------------------------------------------------

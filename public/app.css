@@ -117,7 +117,15 @@ dialog h4 { margin: 4px 0; }
 input[type=range] { padding: 0; }
 
 /* youtube */
-.ytstatus { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 6px 0 10px; display: flex; gap: 10px; align-items: center; }
+.ytstatus { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 6px 0 10px; display: flex; flex-direction: column; gap: 6px; }
+.ytstatus p { margin: 0; }
+.ytchannels { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.ytchannels li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ytchannels li span:first-of-type { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
+.pubchannels { border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; margin: 8px 0; }
+.pubchannels legend { padding: 0 6px; font-size: .9em; }
+.chlist { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.pubjob { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px; }
 .ytstatus img { width: 32px; height: 32px; border-radius: 50%; }
 .ytstatus .ok { color: var(--success); } .ytstatus .bad { color: var(--warning); }
 .guide { padding-inline-start: 20px; font-size: 14px; color: var(--sec); }

@@ -27,6 +27,14 @@ export function backoffDelay(attempt, retryAfterMs = 0) {
   return Math.max(retryAfterMs, Math.round(d * (1 + Math.random() * 0.2)));
 }
 
+/** Is this account (or, with none named, any account) connected for the platform? → the account record or null. */
+export function linkedAccount(platform, accountId) {
+  const st = getAdapter(platform)?.status();
+  if (!st?.linked) return null;
+  if (st.accounts?.length) return accountId ? st.accounts.find((a) => a.id === accountId) || null : st.account || st.accounts[0];
+  return !accountId || !st.account?.id || st.account.id === accountId ? st.account || { id: accountId, name: null } : null;
+}
+
 // ---- events → project SSE + webhooks --------------------------------------------------
 J.onJobChange((job, why, line) => {
   if (why === 'log') deps.emit(job.projectId, { type: 'log', data: { stage: 'publish', platform: job.platform, job: job.id, line } });
@@ -104,10 +112,10 @@ function start(job) {
 async function runJob(job, ctl) {
   const adapter = getAdapter(job.platform);
   if (!adapter) { J.setStatus(job, 'failed', { error: { code: 'not_implemented', message: `${job.platform}: النشر على المنصة دي لسه مش متاح` } }); return; }
-  const st = adapter.status();
-  if (!st.linked || (job.accountId && st.account?.id && st.account.id !== job.accountId)) {
+  const acct = linkedAccount(job.platform, job.accountId);
+  if (!acct) {
     J.setStatus(job, 'awaiting_account', { note: 'account not connected' });
-    jlog(job, `⏸ مستني ربط حساب ${capabilitiesOf(job.platform)?.name || job.platform}`);
+    jlog(job, `⏸ مستني ربط حساب ${capabilitiesOf(job.platform)?.name || job.platform}${job.accountName ? ` «${job.accountName}»` : ''}`);
     return;
   }
   const project = deps.getProject(job.projectId);
@@ -115,7 +123,7 @@ async function runJob(job, ctl) {
   if (!file || !fs.existsSync(file)) { J.setStatus(job, 'failed', { error: { code: 'missing_video', message: 'ملف الفيديو مش موجود — اعمل رندر تاني' } }); return; }
   const resumed = !!job.session;
   J.setStatus(job, 'uploading', { attempts: job.attempts + 1, error: null, nextAttemptAt: null, note: resumed ? 'resume' : 'start' });
-  jlog(job, `▶ ${resumed ? 'استكمال' : 'رفع'} على ${capabilitiesOf(job.platform)?.name || job.platform} «${st.account?.name || '?'}» — محاولة ${job.attempts}/${job.maxAttempts}`);
+  jlog(job, `▶ ${resumed ? 'استكمال' : 'رفع'} على ${capabilitiesOf(job.platform)?.name || job.platform} «${acct.name || job.accountName || '?'}» — محاولة ${job.attempts}/${job.maxAttempts}`);
   try {
     const r = await adapter.upload(job, {
       file, signal: ctl.signal,
@@ -127,7 +135,7 @@ async function runJob(job, ctl) {
     J.setStatus(job, 'published', { progress: 1, remote: { id: r.remoteId, url: r.url, privacy: r.privacy || null, at: new Date().toISOString() }, warnings: [...(job.warnings || []), ...(r.warnings || [])], note: 'published' });
     jlog(job, `✔ اتنشر: ${r.url}${r.privacy ? ` (${r.privacy})` : ''}`);
     for (const w of r.warnings || []) jlog(job, `⚠ ${w}`);
-    deps.notify(job.projectId, 'project.published', { platform: job.platform, job: job.id, videoId: r.remoteId, url: r.url, privacy: r.privacy || null, account: st.account?.name || null });
+    deps.notify(job.projectId, 'project.published', { platform: job.platform, job: job.id, videoId: r.remoteId, url: r.url, privacy: r.privacy || null, account: acct.name || job.accountName || null });
   } catch (e) {
     const reason = ctl.signal.aborted ? ctl.signal.reason : null;
     if (reason === 'cancel') {
@@ -174,7 +182,11 @@ export function mediaOf(project) {
 
 function normTargets(targets) {
   const list = Array.isArray(targets) ? targets : targets ? [targets] : [];
-  return list.map((t) => (typeof t === 'string' ? { platform: t } : t)).filter((t) => t && typeof t.platform === 'string').slice(0, 10);
+  return list.map((t) => {
+    if (typeof t !== 'string') return t;
+    const i = t.indexOf(':'); // "youtube:UCxxxx" = a specific channel; "youtube" = the default one
+    return i > 0 ? { platform: t.slice(0, i), accountId: t.slice(i + 1) } : { platform: t };
+  }).filter((t) => t && typeof t.platform === 'string' && (t.accountId == null || /^[\w-]{1,64}$/.test(t.accountId))).slice(0, 10);
 }
 function parseWhen(v) {
   if (v == null || v === '') return null;
@@ -205,7 +217,9 @@ export function createJobs({ projectId, targets, metadata = {}, scheduledAt = nu
     if (!caps) { out.refused.push({ platform: t.platform, reason: 'منصة مش معروفة' }); continue; }
     if (!adapter) { out.refused.push({ platform: t.platform, reason: `${caps.name}: النشر على المنصة دي لسه مش متاح في النسخة دي`, code: 'not_implemented' }); continue; }
     const st = adapter.status();
-    const accountId = t.accountId || st.account?.id || null;
+    const acct = linkedAccount(t.platform, t.accountId);
+    const accountId = t.accountId || acct?.id || null;
+    const known = acct || (st.accounts || []).find((a) => a.id === accountId);
     const key = J.dedupeKey({ projectId, platform: t.platform, accountId, renderStamp: media.renderStamp });
     if (seen.has(key)) continue;
     seen.add(key);
@@ -214,7 +228,7 @@ export function createJobs({ projectId, targets, metadata = {}, scheduledAt = nu
     const meta = adapter.prepare(project, { ...(metadata.common || {}), ...(metadata[t.platform] || {}) }, getSettings());
     const draft = { platform: t.platform, accountId, metadata: meta, video: media, scheduledAt: when };
     const v = adapter.validate(draft, media);
-    let status = mode === 'review' ? 'awaiting_review' : !st.linked ? 'awaiting_account' : when && Date.parse(when) > Date.now() ? 'scheduled' : 'ready';
+    let status = mode === 'review' ? 'awaiting_review' : !acct ? 'awaiting_account' : when && Date.parse(when) > Date.now() ? 'scheduled' : 'ready';
     let error = null;
     if (v.errors.length) {
       if (onInvalid === 'reject') throw err(400, v.errors.join(' · '), { errors: v.errors });
@@ -222,7 +236,7 @@ export function createJobs({ projectId, targets, metadata = {}, scheduledAt = nu
       if (onInvalid === 'fail') status = 'failed';
     }
     const job = J.insertJob({
-      projectId, platform: t.platform, accountId, accountName: st.account?.name || null, mode, title: meta.title || '',
+      projectId, platform: t.platform, accountId, accountName: known?.name || null, mode, title: meta.title || '',
       video: { file: media.file, size: media.size, renderStamp: media.renderStamp, duration: media.duration, width: media.width, height: media.height },
       metadata: meta, scheduledAt: when, status, dedupeKey: key, duplicateOf: dup?.id || null, warnings: v.warnings,
     });
@@ -242,8 +256,7 @@ function need(id) {
   return j;
 }
 function readyStatus(job) {
-  const st = getAdapter(job.platform)?.status();
-  if (!st?.linked) return 'awaiting_account';
+  if (!linkedAccount(job.platform, job.accountId)) return 'awaiting_account';
   return job.scheduledAt && Date.parse(job.scheduledAt) > Date.now() ? 'scheduled' : 'ready';
 }
 function revalidate(job) {
@@ -330,13 +343,12 @@ export function duplicateJob(id) {
 
 /** A platform account was linked or unlinked: waiting jobs move on. */
 export function accountsChanged(platform) {
-  const st = getAdapter(platform)?.status();
-  if (!st?.linked) return 0;
   let n = 0;
   for (const j of J.listJobs({ platform, status: 'awaiting_account' })) {
-    if (j.accountId && st.account?.id && j.accountId !== st.account.id) continue;
-    J.setStatus(j, j.scheduledAt && Date.parse(j.scheduledAt) > Date.now() ? 'scheduled' : 'ready', { accountId: st.account?.id || j.accountId, accountName: st.account?.name || j.accountName, note: 'account linked' });
-    jlog(j, `✔ الحساب اتربط «${st.account?.name || ''}» — المهمة دخلت الطابور`);
+    const acct = linkedAccount(platform, j.accountId);
+    if (!acct) continue;
+    J.setStatus(j, j.scheduledAt && Date.parse(j.scheduledAt) > Date.now() ? 'scheduled' : 'ready', { accountId: j.accountId || acct.id, accountName: acct.name || j.accountName, error: null, note: 'account linked' });
+    jlog(j, `✔ الحساب اتربط «${acct.name || ''}» — المهمة دخلت الطابور`);
     n++;
   }
   schedule(0);

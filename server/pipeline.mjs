@@ -503,10 +503,12 @@ Q.configure({
 export const startPublishing = () => Q.init();
 
 /** "Publish" in the render panel: one manual YouTube job (or the targets given). */
-export function publishProject(id, { privacy, platforms, metadata, scheduledAt, allowDuplicate = false } = {}) {
+export function publishProject(id, { privacy, platforms, channels, metadata, scheduledAt, allowDuplicate = false } = {}) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
-  const targets = Array.isArray(platforms) && platforms.length ? platforms : ['youtube'];
+  // channels: YouTube channel ids to publish to (one job each); none = the default channel
+  const chans = Array.isArray(channels) ? channels.filter((c) => typeof c === 'string' && /^[\w-]{1,64}$/.test(c)).slice(0, 10) : [];
+  const targets = Array.isArray(platforms) && platforms.length ? platforms : chans.length ? chans.map((c) => `youtube:${c}`) : ['youtube'];
   const meta = { ...(metadata && typeof metadata === 'object' ? metadata : {}) };
   if (privacy) meta.youtube = { ...(meta.youtube || {}), privacy };
   const r = Q.createJobs({ projectId: id, targets, metadata: meta, scheduledAt, mode: 'manual', allowDuplicate: !!allowDuplicate, onInvalid: 'reject' });
@@ -524,7 +526,7 @@ export function setPublishing(id, { mode, targets } = {}) {
     o.publishMode = mode; o.publish = mode === 'auto';
   }
   if (targets !== undefined) {
-    if (!Array.isArray(targets) || !targets.length || targets.some((t) => typeof t !== 'string' || !/^[a-z0-9-]{2,30}$/.test(t))) throw httpError(400, 'publishTargets must be a list of platform ids');
+    if (!Array.isArray(targets) || !targets.length || targets.some((t) => typeof t !== 'string' || !/^[a-z0-9-]{2,30}(:[\w-]{1,64})?$/.test(t))) throw httpError(400, 'publishTargets must be a list of platform ids (or platform:account)');
     o.publishTargets = [...new Set(targets)].slice(0, 10);
   }
   p.options = o;
