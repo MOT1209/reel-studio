@@ -40,7 +40,9 @@ export function bus(id) {
   return buses.get(id);
 }
 
+const deleted = new Set(); // ids deleted in this process: a late write (an upload finishing) must not recreate them
 function save(p) {
+  if (deleted.has(p.id)) return;
   p.updatedAt = new Date().toISOString();
   const { lastPreview, ...persist } = p;
   writeFileAtomic(path.join(projectDir(p.id), 'project.json'), JSON.stringify(persist, null, 1));
@@ -123,8 +125,10 @@ export function createProject({ topic, seconds = 30, approvals = {}, voiceMode =
 export async function deleteProject(id) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
+  deleted.add(id); // from here on, nothing in flight can write the project back to disk
   await cancel(id);
   await thumbing.get(id)?.catch(() => {});
+  await thumbUploads.get(id)?.catch(() => {});
   cache.delete(id);
   fs.rmSync(projectDir(id), { recursive: true, force: true });
 }
@@ -221,8 +225,11 @@ export function runPipeline(id) {
       running.delete(id);
       save(p);
     }
-    // a finished render gets its thumbnails before an automatic publish picks one up
-    if (p.stages.render.status === 'done' && !thumbsFresh(p)) await generateThumbnails(id).catch(() => {});
+    // a finished render gets its thumbnails before an automatic publish picks one up; a cancel asked while they
+    // are made (the pipeline is no longer "running" then) still stops that publish
+    const cancelsBefore = cancels.get(id) || 0;
+    if (p.stages.render.status === 'done' && !thumbsFresh(p) && !deleted.has(id)) await generateThumbnails(id).catch(() => {});
+    if ((cancels.get(id) || 0) !== cancelsBefore || deleted.has(id)) return;
     if (p.stages.render.status === 'done' && p.options?.publish && !p.publish?.videoId && p.publish?.status !== 'running' && youtubeStatus().linked) {
       publishProject(id).catch(() => {});
     }
@@ -240,7 +247,9 @@ export async function shutdown() {
   return ids.length;
 }
 
+const cancels = new Map(); // id → how many cancels were asked (the automatic publish checks it did not change)
 export async function cancel(id) {
+  cancels.set(id, (cancels.get(id) || 0) + 1);
   cancelPublish(id);
   return stopRun(id);
 }
