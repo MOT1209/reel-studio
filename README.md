@@ -43,7 +43,7 @@ Then open **⚙ Settings** and add the keys you need:
 - **Voice** — either **ElevenLabs** (best captions: per-character timestamps) or an **OpenAI-compatible** `/audio/speech` endpoint.
   Uploaded voice-overs use **Deepgram** for word timing (otherwise timing is estimated from pauses).
 - **Stock libraries** (optional) — Pexels, Pixabay, Unsplash. Without them, scenes are drawn with icons.
-- **YouTube** (optional) — OAuth client for direct publishing.
+- **YouTube** (optional) — OAuth client for direct publishing. Publishing runs through a queue with Manual / Review / Auto modes, resumable uploads that survive a restart, and retries; see [the publishing notes](docs/PUBLISHING-AUDIT.md).
 - **Svix** (optional) — outbound webhooks for project events.
 
 ## How it works
@@ -238,7 +238,7 @@ data/        projects · assets · fonts · skills · logs        (git-ignored)
 - **الصوت** — إما **ElevenLabs** (الأدق للكابشن لأنه بيدّي توقيت كل حرف) أو أي API متوافق (`/audio/speech`).
   الصوت المرفوع بياخد التوقيت من **Deepgram** (ولو مفيش مفتاح، التوقيت بيتقدّر من السكتات).
 - **مكتبات الصور** (اختياري) — Pexels وPixabay وUnsplash. من غيرها المشاهد بتترسم بالأيقونات.
-- **يوتيوب** (اختياري) — OAuth للنشر المباشر.
+- **يوتيوب** (اختياري) — OAuth للنشر المباشر. النشر بيمشي في طابور بتلات طرق: يدوي / مراجعة / تلقائي، والرفع بيكمّل من مكانه حتى لو البرنامج اتقفل، وبيعيد المحاولة لوحده؛ التفاصيل في [ملاحظات النشر](docs/PUBLISHING-AUDIT.md).
 - **Svix** (اختياري) — webhooks لأحداث المشروع.
 
 ## كيف يعمل

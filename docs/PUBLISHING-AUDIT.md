@@ -66,7 +66,28 @@ Job statuses: `awaiting_account · awaiting_review · ready · scheduled · uplo
 Platforms other than YouTube are in the registry with their documented capabilities and `implemented: false`;
 creating a job for them is refused with a clear message until their adapter lands.
 
-## 5. Roadmap
+## 5. Publishing API (local server)
+
+| Method + path | What it does |
+|---|---|
+| `GET /api/publish/platforms` | capabilities of every platform + connection status (no tokens) |
+| `GET /api/publish/jobs?project=&platform=&status=&account=` | jobs, queue order (`status` takes a comma list) |
+| `POST /api/publish/jobs` `{ projectId, platforms, metadata: { common, <platform> }, scheduledAt, mode: manual\|review, allowDuplicate }` | creates one job per platform; refused platforms come back in `refused` with a reason |
+| `GET/PATCH /api/publish/jobs/:id` `{ metadata, scheduledAt }` | read / edit a job that is not uploading or finished |
+| `POST /api/publish/jobs/:id/{cancel,retry,approve,reject,duplicate}` | job actions (`approve` takes the same edits as PATCH) |
+| `POST /api/projects/:id/publish` `{ privacy, metadata, scheduledAt, allowDuplicate }` | the render panel's button: a manual YouTube job |
+| `PUT /api/projects/:id/options` `{ publishMode, publishTargets }` | the project's mode (`publish: true/false` still works: auto / manual) |
+
+Modes, applied when a render finishes (`pipeline.runPipeline` → `queue.onRenderComplete`):
+**manual** creates nothing; **review** creates jobs in `awaiting_review` (nothing is uploaded until approved);
+**auto** queues them right away. A missing account gives `awaiting_account`, invalid metadata a `failed` job with
+the reason; nothing is skipped silently. YouTube requires an explicit audience choice ("made for kids") per video:
+the default lives in Settings → YouTube, and an upload without one is refused with that message.
+
+Tests (all offline): `npm run test:publish-core`, `npm run test:publish-youtube`, `npm run test:publish-modes`,
+plus the YouTube part of `npm run e2e`.
+
+## 6. Roadmap
 
 | Phase | Content | Status |
 |---|---|---|
@@ -85,7 +106,7 @@ creating a job for them is refused with a clear message until their adapter land
 Decision: Instagram uses Facebook Login (accounts linked to a Facebook Page). Instagram Login, for professional
 accounts with no Page, is a known limitation for now.
 
-## 6. External requirements (not verifiable here)
+## 7. External requirements (not verifiable here)
 
 - YouTube: uploads from an unverified Google Cloud project are locked to **Private** until the project passes the
   YouTube API audit. Quota depends on the Cloud project (see Google Cloud Console → Quotas).

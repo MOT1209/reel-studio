@@ -31,7 +31,7 @@ export function backoffDelay(attempt, retryAfterMs = 0) {
 J.onJobChange((job, why, line) => {
   if (why === 'log') deps.emit(job.projectId, { type: 'log', data: { stage: 'publish', platform: job.platform, job: job.id, line } });
   else if (why === 'progress') deps.emit(job.projectId, { type: 'progress', data: { stage: 'publish', platform: job.platform, job: job.id, frame: Math.round(job.progress * 100), total: 100 } });
-  else { deps.emit(job.projectId, { type: 'publish', data: J.publicJob(job) }); deps.onProjectChange(job.projectId); }
+  else deps.onProjectChange(job.projectId); // a 'state' event with the new publish summary
 });
 function jlog(job, line) {
   const clean = redact(String(line));
