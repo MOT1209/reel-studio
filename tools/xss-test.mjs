@@ -40,6 +40,7 @@ child.stdout.resume();
 
 const planted = [];
 const proj = await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: PAY, autostart: false }) }); planted.push(['project', proj.status]);
+const sr = await api('/api/series', { method: 'POST', body: JSON.stringify({ name: PAY, topics: [PAY, PAY + ' 2'], autostart: false }) }); planted.push(['series', sr.status]);
 const img = path.join(TMP, 'p.jpg'); execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=size=200x200', '-frames:v', '1', img]);
 const up = await fetch(`${BASE}/api/assets`, { method: 'POST', body: fs.readFileSync(img), headers: { Origin: BASE, 'x-filename': encodeURIComponent(PAY + '.jpg'), 'x-folder': encodeURIComponent(PAY), 'x-tags': encodeURIComponent(PAY), 'x-license-name': encodeURIComponent(PAY), 'x-license-attribution': encodeURIComponent(PAY), 'x-license-notes': encodeURIComponent(PAY) } });
 planted.push(['asset', up.status]);

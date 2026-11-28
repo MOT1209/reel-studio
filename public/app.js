@@ -54,6 +54,16 @@ $('#newForm').addEventListener('submit', async (e) => {
   const file = $('#voiceFile').files[0];
   if (voiceMode === 'upload' && !file) { $('#newErr').textContent = 'اختار ملف الصوت الأول.'; return; }
   const approvals = Object.fromEntries([...document.querySelectorAll('[data-appr]')].map((c) => [c.dataset.appr, c.checked ? 'wait' : 'auto']));
+  if (newMode() === 'series') {
+    try {
+      const sr = await api('/api/series', { method: 'POST', body: JSON.stringify({ name: $('#seriesName').value, topics: $('#topic').value, seconds: $('#seconds').value === 'auto' ? 'auto' : Number($('#seconds').value), approvals, options: { publish: !!$('#newPublish')?.checked, dialect: $('#dialect').value, research: $('#research').checked, platform: $('#newPlatform').value } }) });
+      $('#topic').value = ''; updateTopicCount();
+      toast(`اتعملت سلسلة «${sr.name}» من ${sr.projects.length} مواضيع — هتتعمل واحد ورا التاني`);
+      await loadProjects();
+      if (sr.projects[0]) openProject(sr.projects[0].id);
+    } catch (err) { $('#newErr').textContent = err.message; }
+    return;
+  }
   try {
     const p = await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: $('#topic').value, seconds: $('#seconds').value === 'auto' ? 'auto' : Number($('#seconds').value), approvals, voiceMode, autostart: voiceMode !== 'upload', options: { publish: !!$('#newPublish')?.checked, dialect: $('#dialect').value, research: $('#research').checked, platform: $('#newPlatform').value } }) });
     if (voiceMode === 'upload') {
@@ -72,9 +82,64 @@ async function loadProjects() {
   $('#projects').innerHTML = projects.length ? projects.map((p) => `
     <li data-id="${esc(p.id)}" class="${current?.id === p.id ? 'active' : ''}">
       <div class="t">${esc(p.title || p.topic)}</div>
-      <div class="m">${STAGES.map((s) => `<span class="pip ${esc(p.statuses[s])}" title="${STAGE_AR[s]}"></span>`).join('')} · ${p.seconds === 'auto' ? 'أوتو' : p.seconds >= 90 ? Math.round(p.seconds / 60) + ' دقيقة' : p.seconds + ' ث'}${p.chapters ? ` · ${p.chapters} فصل` : ''} · ${esc(p.createdAt.slice(0, 10))}</div>
+      <div class="m">${STAGES.map((s) => `<span class="pip ${esc(p.statuses[s])}" title="${STAGE_AR[s]}"></span>`).join('')} · ${p.seconds === 'auto' ? 'أوتو' : p.seconds >= 90 ? Math.round(p.seconds / 60) + ' دقيقة' : p.seconds + ' ث'}${p.chapters ? ` · ${p.chapters} فصل` : ''}${p.series ? ` · <span class="sbadge" title="${esc(p.series.name)}">سلسلة ${p.series.index}/${p.series.total}</span>` : ''} · ${esc(p.createdAt.slice(0, 10))}</div>
     </li>`).join('') : '<li class="hint">لسه مفيش مشاريع.</li>';
   document.querySelectorAll('#projects li[data-id]').forEach((li) => li.addEventListener('click', () => openProject(li.dataset.id)));
+  loadSeries().catch(() => {});
+}
+
+// ---------- series (many topics, one queue) ----------
+const newMode = () => document.querySelector('input[name=newMode]:checked')?.value || 'one';
+const SERIES_STATE = { done: 'خلص', running: 'شغال…', queued: 'في الطابور', review: 'مستني موافقتك', error: 'خطأ', idle: 'متوقف' };
+function updateTopicCount() {
+  const el = $('#topicCount');
+  if (newMode() !== 'series') { el.hidden = true; return; }
+  const n = new Set($('#topic').value.split('\n').map((x) => x.replace(/^\s*(?:[-*•·]|\d+[.)-])\s*/, '').trim()).filter(Boolean)).size;
+  el.hidden = false;
+  el.textContent = n ? `${n} موضوع — هيتعملوا واحد ورا التاني` : 'اكتب موضوع في كل سطر (من 2 لـ 30)';
+  $('#newSubmit').textContent = n ? `ابدأ السلسلة (${n}) ▶` : 'ابدأ السلسلة ▶';
+}
+function applyNewMode() {
+  const series = newMode() === 'series';
+  $('#seriesNameRow').hidden = !series;
+  $('#topicLabel').textContent = series ? 'المواضيع — موضوع في كل سطر' : 'الموضوع';
+  $('#topic').rows = series ? 7 : 2;
+  $('#topic').placeholder = series ? 'ليه بنتاوب؟\nليه البحر مالح؟\nليه السما زرقا؟' : 'مثلاً: ليه بنتاوب لما حد يتاوب؟';
+  // a series is voiced with TTS: an uploaded recording belongs to one topic
+  $('#voiceFieldset').hidden = series;
+  if (series) { const tts = document.querySelector('input[name=voiceMode][value=tts]'); if (tts) { tts.checked = true; $('#voiceFile').hidden = true; } }
+  if (!series) $('#newSubmit').textContent = 'ابدأ ▶';
+  updateTopicCount();
+}
+document.querySelectorAll('input[name=newMode]').forEach((r) => r.addEventListener('change', applyNewMode));
+$('#topic').addEventListener('input', updateTopicCount);
+
+let seriesPoll = null;
+const seriesOpen = new Map(); // series id → opened/closed by the user (kept across refreshes)
+async function loadSeries() {
+  const { series } = await api('/api/series');
+  $('#seriesPanel').hidden = !series.length;
+  $('#seriesList').innerHTML = series.map((sr) => {
+    const c = sr.counts, pct = c.total ? Math.round((100 * c.done) / c.total) : 0;
+    const chips = [['running', c.running], ['queued', c.queued], ['review', c.review], ['error', c.error]].filter(([, k]) => k).map(([s, k]) => `<span class="schip ${s}">${SERIES_STATE[s]} ${k}</span>`).join('');
+    const btn = sr.active ? `<button type="button" class="small" data-series-stop="${esc(sr.id)}">■ إيقاف</button>`
+      : c.idle + c.error > 0 ? `<button type="button" class="small" data-series-run="${esc(sr.id)}" title="يكمّل المواضيع اللي ما خلصتش (اللي مستنية موافقتك بتفضل مستنياك)">▶ كمّل</button>` : '';
+    // open while it works or needs the user (approval, error), unless the user opened/closed it by hand
+    const open = seriesOpen.has(sr.id) ? seriesOpen.get(sr.id) : sr.active || c.review > 0 || c.error > 0;
+    return `<details class="series" data-series="${esc(sr.id)}" ${open ? 'open' : ''}><summary><b>${esc(sr.name)}</b> <span class="hint">${c.done}/${c.total} خلصوا${c.review ? ` · ${c.review} مستني موافقتك` : ''}</span></summary>
+      <div class="bar" aria-label="تقدّم السلسلة ${pct}%"><i style="width:${pct}%"></i></div>
+      <div class="schips">${chips}${btn}</div>
+      <ol class="slist">${sr.projects.map((x) => `<li><button type="button" class="slink${current?.id === x.id ? ' on' : ''}" data-series-open="${esc(x.id)}"><span dir="auto">${esc(x.title || x.topic)}</span><span class="sstate ${x.state}">${SERIES_STATE[x.state] || ''}</span></button></li>`).join('')}</ol>
+    </details>`;
+  }).join('');
+  // a click on the header is the user's choice ("toggle" also fires when a series is rendered open)
+  document.querySelectorAll('details[data-series] > summary').forEach((sm) => sm.addEventListener('click', () => seriesOpen.set(sm.parentElement.dataset.series, !sm.parentElement.open)));
+  document.querySelectorAll('[data-series-open]').forEach((b) => b.addEventListener('click', () => openProject(b.dataset.seriesOpen)));
+  document.querySelectorAll('[data-series-run]').forEach((b) => b.addEventListener('click', () => act(() => api(`/api/series/${b.dataset.seriesRun}/run`, { method: 'POST' })).then(loadProjects)));
+  document.querySelectorAll('[data-series-stop]').forEach((b) => b.addEventListener('click', () => act(() => api(`/api/series/${b.dataset.seriesStop}/stop`, { method: 'POST' })).then(loadProjects)));
+  // the open project's events refresh the list; a series working on other projects needs its own refresh
+  clearTimeout(seriesPoll);
+  if (series.some((sr) => sr.active)) seriesPoll = setTimeout(() => loadProjects().catch(() => {}), 4000);
 }
 
 // ---------- project view ----------

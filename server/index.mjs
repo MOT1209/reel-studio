@@ -14,6 +14,7 @@ import * as EM from './engines/manager.mjs';
 import { SCHEMA } from './scene-schema.mjs';
 import { BUNDLE_DIR as REMOTION_DIR } from './engines/remotion.mjs';
 import * as P from './pipeline.mjs';
+import * as SR from './series.mjs';
 import { estimateRender } from './render-estimate.mjs';
 import { log as slog, redact, logFile } from './logger.mjs';
 import * as AR from './arabic.mjs';
@@ -248,6 +249,14 @@ async function route(req, res) {
       throw P.httpError(404, 'unknown Arabic operation');
     }
     if (a === 'arabic' && id === 'ops' && m === 'GET') return json(res, 200, { ops: Object.fromEntries(Object.entries(AR.OPS).map(([k, v]) => [k, v.label])) });
+    // series: many topics → one project each, run one after another (server/series.mjs)
+    if (a === 'series') {
+      if (!id && m === 'GET') return json(res, 200, { series: SR.listSeries() });
+      if (!id && m === 'POST') return json(res, 201, SR.createSeries(await readJson(req)));
+      if (id && !b && m === 'GET') { const sr = SR.getSeries(id); return sr ? json(res, 200, sr) : json(res, 404, { error: 'series not found' }); }
+      if (id && b === 'run' && m === 'POST') return json(res, 200, SR.resumeSeries(id));
+      if (id && b === 'stop' && m === 'POST') return json(res, 200, await SR.stopSeries(id));
+    }
     if (a === 'projects') {
       if (!id) {
         if (m === 'GET') return json(res, 200, { projects: P.listProjects() });
@@ -262,7 +271,7 @@ async function route(req, res) {
       if (!p) return json(res, 404, { error: 'project not found' });
       if (!b) {
         if (m === 'GET') return json(res, 200, P.publicProject(p));
-        if (m === 'DELETE') { await P.deleteProject(id); return json(res, 200, { ok: true }); }
+        if (m === 'DELETE') { await P.deleteProject(id); SR.forgetProject(id); return json(res, 200, { ok: true }); }
       }
       if (b === 'events' && m === 'GET') return sse(req, res, id);
       if (b === 'run' && m === 'POST') return json(res, 200, { started: P.runPipeline(id) });
@@ -389,6 +398,7 @@ async function gracefulShutdown(sig) {
   const force = setTimeout(() => { killAllChildren().finally(() => process.exit(1)); }, 8000); force.unref();
   server.close();
   server.closeAllConnections?.();
+  SR.shutdown(); // empty the series queue first, or it would start the next topic as each run is stopped
   try { const n = await P.shutdown(); if (n) slog('info', `stopped ${n} running job(s)`); } catch (e) { slog('error', 'shutdown error', { err: e }); }
   await killAllChildren();
   process.exit(0);

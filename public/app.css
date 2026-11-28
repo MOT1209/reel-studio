@@ -451,3 +451,22 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
 .thumbopt { display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: 12px; border: 2px solid var(--line); background: var(--elev); color: var(--text); cursor: pointer; text-align: center; font-size: 13px; }
 .thumbopt img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; display: block; }
 .thumbopt.on { border-color: var(--accent); }
+
+/* series: mode switch in the new-reel form, the series panel, the badge in the project list */
+.seg { display: flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--elev); margin-bottom: 10px; }
+.seg label { flex: 1 1 0; display: flex; align-items: center; justify-content: center; gap: 6px; margin: 0; padding: 6px 8px; border-radius: 8px; cursor: pointer; font-size: 13px; color: var(--sec); }
+.seg label:has(input:checked) { background: var(--card); color: var(--text); font-weight: 700; }
+.seg input { width: auto; margin: 0; }
+.series { border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; margin-bottom: 8px; }
+.series summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; }
+.series .bar { margin: 8px 0 6px; }
+.schips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.schip { font-size: 11.5px; padding: 1px 8px; border-radius: 10px; background: var(--elev); color: var(--sec); }
+.schip.running { color: var(--accent); } .schip.review { color: #8EA2FF; } .schip.error { color: var(--warning); }
+.schips button { margin-inline-start: auto; }
+.slist { margin: 8px 0 0; padding-inline-start: 22px; display: flex; flex-direction: column; gap: 2px; }
+.slist button.slink { width: 100%; display: flex; justify-content: space-between; gap: 8px; padding: 4px 6px; background: transparent; border: 0; border-radius: 6px; color: var(--text); font-size: 12.5px; text-align: start; cursor: pointer; }
+.slist button.slink:hover, .slist button.slink.on { background: var(--elev); }
+.slist .sstate { flex: none; color: var(--sec); font-size: 11px; }
+.slist .sstate.running { color: var(--accent); } .slist .sstate.review { color: #8EA2FF; } .slist .sstate.error { color: var(--warning); } .slist .sstate.done { color: var(--success); }
+.sbadge { color: var(--accent); }

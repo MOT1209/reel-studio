@@ -34,8 +34,16 @@
   <aside class="side">
     <form id="newForm" class="panel">
       <h3>ريل جديد</h3>
-      <label>الموضوع
+      <div class="seg" role="radiogroup" aria-label="نوع الإنتاج">
+        <label><input type="radio" name="newMode" value="one" checked> ريل واحد</label>
+        <label><input type="radio" name="newMode" value="series"> سلسلة</label>
+      </div>
+      <label id="seriesNameRow" hidden>اسم السلسلة
+        <input id="seriesName" maxlength="60" placeholder="مثلاً: علوم في دقيقة">
+      </label>
+      <label><span id="topicLabel">الموضوع</span>
         <textarea id="topic" rows="2" required placeholder="مثلاً: ليه بنتاوب لما حد يتاوب؟"></textarea>
+        <span class="hint" id="topicCount" hidden></span>
       </label>
       <label>مدة الفيديو
         <select id="seconds">
@@ -57,7 +65,7 @@
         </label>
       </div>
       <label class="row"><input type="checkbox" id="research" checked> بحث مبدئي قبل الكتابة (ملاحظات غير متحقق منها)</label>
-      <fieldset>
+      <fieldset id="voiceFieldset">
         <legend>الصوت</legend>
         <label class="row"><input type="radio" name="voiceMode" value="tts" checked> ElevenLabs (TTS)</label>
         <label class="row"><input type="radio" name="voiceMode" value="upload"> ملف صوتي من عندي</label>
@@ -69,9 +77,13 @@
         <div class="approvals" id="newApprovals"></div>
       </fieldset>
       <label class="row" id="newPublishRow"><input type="checkbox" id="newPublish"> انشر على يوتيوب بعد الرندر</label>
-      <button type="submit" class="primary">ابدأ ▶</button>
+      <button type="submit" class="primary" id="newSubmit">ابدأ ▶</button>
       <p class="err" id="newErr"></p>
     </form>
+    <div class="panel" id="seriesPanel" hidden>
+      <h3>السلاسل</h3>
+      <div id="seriesList"></div>
+    </div>
     <div class="panel">
       <h3>المشاريع</h3>
       <ul id="projects" class="projects"></ul>
