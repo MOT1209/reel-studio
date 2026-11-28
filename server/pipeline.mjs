@@ -240,6 +240,18 @@ export function runPipeline(id) {
 }
 
 /**
+ * Every start the user asks for (run, approve, re-run). A project in a series goes through the series queue
+ * (server/series.mjs registers it with setStarter), so it never runs next to the series' current project.
+ */
+let starter = null;
+export function setStarter(fn) { starter = fn; }
+export function startPipeline(id) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  return starter && p.series ? starter(id) : runPipeline(id);
+}
+
+/**
  * Starts the pipeline (if it is not running already) and resolves when that run has settled: stopped at a review,
  * failed, cancelled or done (thumbnails included). Used by the series queue to run projects one after another.
  */
@@ -292,7 +304,7 @@ export async function approve(id, stage) {
   p.stages[stage].status = 'done';
   log(p, stage, '✔ approved');
   save(p);
-  runPipeline(id);
+  startPipeline(id);
 }
 
 export async function rerun(id, stage) {
@@ -305,7 +317,7 @@ export async function rerun(id, stage) {
   resetFrom(p, stage);
   log(p, stage, '↻ re-run requested');
   save(p);
-  runPipeline(id);
+  startPipeline(id);
 }
 
 export function setApprovals(id, approvals) {

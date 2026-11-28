@@ -118,6 +118,11 @@ let seriesPoll = null;
 const seriesOpen = new Map(); // series id → opened/closed by the user (kept across refreshes)
 async function loadSeries() {
   const { series } = await api('/api/series');
+  // the refresh rebuilds the panel: remember which control had keyboard focus, to put it back
+  const ae = document.activeElement, list = $('#seriesList');
+  const focusSel = ae && list.contains(ae) ? (ae.dataset.seriesOpen ? `[data-series-open="${CSS.escape(ae.dataset.seriesOpen)}"]`
+    : ae.dataset.seriesRun ? `[data-series-run="${CSS.escape(ae.dataset.seriesRun)}"]` : ae.dataset.seriesStop ? `[data-series-stop="${CSS.escape(ae.dataset.seriesStop)}"]`
+      : ae.tagName === 'SUMMARY' ? `details[data-series="${CSS.escape(ae.parentElement.dataset.series)}"] > summary` : null) : null;
   $('#seriesPanel').hidden = !series.length;
   $('#seriesList').innerHTML = series.map((sr) => {
     const c = sr.counts, pct = c.total ? Math.round((100 * c.done) / c.total) : 0;
@@ -137,6 +142,9 @@ async function loadSeries() {
   document.querySelectorAll('[data-series-open]').forEach((b) => b.addEventListener('click', () => openProject(b.dataset.seriesOpen)));
   document.querySelectorAll('[data-series-run]').forEach((b) => b.addEventListener('click', () => act(() => api(`/api/series/${b.dataset.seriesRun}/run`, { method: 'POST' })).then(loadProjects)));
   document.querySelectorAll('[data-series-stop]').forEach((b) => b.addEventListener('click', () => act(() => api(`/api/series/${b.dataset.seriesStop}/stop`, { method: 'POST' })).then(loadProjects)));
+  // stop and resume swap places in the same series: a focused one passes the focus to the other
+  const sid = ae?.dataset?.seriesRun || ae?.dataset?.seriesStop;
+  if (focusSel) (list.querySelector(focusSel) || (sid ? list.querySelector(`details[data-series="${CSS.escape(sid)}"] :is([data-series-run], [data-series-stop])`) : null))?.focus();
   // the open project's events refresh the list; a series working on other projects needs its own refresh
   clearTimeout(seriesPoll);
   if (series.some((sr) => sr.active)) seriesPoll = setTimeout(() => loadProjects().catch(() => {}), 4000);

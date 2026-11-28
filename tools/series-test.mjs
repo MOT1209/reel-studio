@@ -84,12 +84,29 @@ await test('stop takes the queued projects out and cancels the running one; resu
   assert.equal(end.active, false);
 });
 
+await test('starting a series project by hand while another one runs queues it next, never alongside', async () => {
+  const s3 = await api('/api/series', { method: 'POST', body: JSON.stringify({ name: 'تالتة', topics: 'د ليه؟\nهـ ليه؟\nو ليه؟', seconds: 10, approvals, options: { research: false } }) });
+  const [a, , c] = s3.projects.map((x) => x.id);
+  await until('the first one running', async () => (await api(`/api/series/${s3.id}`)).projects[0].state === 'running');
+  const r = await api(`/api/projects/${c}/run`, { method: 'POST' });
+  assert.equal(r.started, true);
+  const now = await api(`/api/series/${s3.id}`);
+  assert.equal(now.counts.running, 1, 'still one at a time');
+  assert.equal(now.projects[2].state, 'queued');
+  const end = await until('all three at the review', async () => { const x = await api(`/api/series/${s3.id}`); return x.counts.review === 3 && x; });
+  const ps = await Promise.all(end.projects.map((x) => api(`/api/projects/${x.id}`)));
+  const byId = Object.fromEntries(ps.map((p) => [p.id, p]));
+  // the topic started by hand went next: after the first, before the second
+  assert.ok(byId[c].stages.script.startedAt >= byId[a].stages.storyboard.endedAt, 'the third did not wait for the first');
+  assert.ok(byId[s3.projects[1].id].stages.script.startedAt >= byId[c].stages.storyboard.endedAt, 'the third went ahead of the second');
+});
+
 await test('a deleted project leaves its series; the series list shows both series with their counts', async () => {
   await api(`/api/projects/${series.projects[1].id}`, { method: 'DELETE' });
   const s = await api(`/api/series/${series.id}`);
   assert.deepEqual(s.projects.map((x) => x.id), [series.projects[0].id, series.projects[2].id]);
   const { series: all } = await api('/api/series');
-  assert.equal(all.length, 2);
+  assert.equal(all.length, 3);
   assert.ok(all.every((x) => x.counts.total >= 2 && typeof x.counts.done === 'number'));
 });
 

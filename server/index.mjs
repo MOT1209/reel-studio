@@ -274,7 +274,7 @@ async function route(req, res) {
         if (m === 'DELETE') { await P.deleteProject(id); SR.forgetProject(id); return json(res, 200, { ok: true }); }
       }
       if (b === 'events' && m === 'GET') return sse(req, res, id);
-      if (b === 'run' && m === 'POST') return json(res, 200, { started: P.runPipeline(id) });
+      if (b === 'run' && m === 'POST') return json(res, 200, { started: P.startPipeline(id) });
       if (b === 'estimate' && m === 'GET') return json(res, 200, { estimate: estimateRender(p) });
       if (b === 'cancel' && m === 'POST') return json(res, 200, { cancelled: await P.cancel(id) });
       if (b === 'approvals' && m === 'PUT') { P.setApprovals(id, await readJson(req)); return json(res, 200, P.publicProject(p)); }

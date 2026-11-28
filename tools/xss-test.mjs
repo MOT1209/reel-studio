@@ -50,7 +50,7 @@ const ex = await api('/api/style/examples', { method: 'POST', body: JSON.stringi
 const st = await api('/api/settings', { method: 'PUT', body: JSON.stringify({ llm: { model: PAY }, elevenlabs: { voiceId: PAY }, pronunciation: PAY }) }); planted.push(['settings', st.status]);
 console.log('planted:', JSON.stringify(planted));
 for (const k of ['project', 'asset', 'skill', 'mcp']) assert.ok(planted.some(([x, s]) => x === k && s === 201), `${k} payload was not accepted — test would prove nothing`);
-for (const k of ['example', 'settings']) assert.ok(planted.some(([x, s]) => x === k && s >= 200 && s < 300), `${k} payload was not accepted — test would prove nothing`);
+for (const k of ['example', 'settings', 'series']) assert.ok(planted.some(([x, s]) => x === k && s >= 200 && s < 300), `${k} payload was not accepted — test would prove nothing`);
 assert.equal(fs.readdirSync(EXAMPLES).length, 1, 'the example was written to the temp examples folder');
 assert.equal(repoExamples(), repoBefore, 'nothing was written into references/examples');
 

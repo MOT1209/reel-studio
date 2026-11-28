@@ -47,9 +47,9 @@ function projectState(p) {
   const st = P.STAGES.map((s) => p.stages[s].status);
   if (P.isRunning(p.id)) return 'running';
   if (p.stages.render.status === 'done') return 'done';
+  if (queue.some((q) => q.projectId === p.id)) return 'queued'; // a failed one resumed is waiting its turn
   if (st.includes('error')) return 'error';
   if (st.includes('review')) return 'review';
-  if (queue.some((q) => q.projectId === p.id)) return 'queued';
   return 'idle';
 }
 
@@ -132,6 +132,22 @@ export async function stopSeries(id) {
   if (current?.seriesId === id) await P.cancel(current.projectId);
   return publicSeries(s);
 }
+
+/**
+ * A start the user asked for on a project of a series (run, approve, re-run): it goes to the FRONT of the queue —
+ * next, ahead of the other topics — instead of running next to the series' current project.
+ */
+function startSeriesProject(pid) {
+  const p = P.getProject(pid);
+  if (!p?.series) return P.runPipeline(pid);
+  if (P.isRunning(pid) || current?.projectId === pid) return false;
+  const i = queue.findIndex((q) => q.projectId === pid);
+  if (i >= 0) queue.splice(i, 1);
+  queue.unshift({ seriesId: p.series.id, projectId: pid });
+  pump();
+  return true;
+}
+P.setStarter(startSeriesProject);
 
 /** Runs the queue, one project at a time. */
 async function pump() {
