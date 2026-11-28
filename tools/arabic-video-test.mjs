@@ -114,5 +114,8 @@ await test('final video · Arabic is shaped: a joined word is narrower than the 
   assert.ok(r.joined < r.iso - 4, `joined ${r.joined.toFixed(1)} vs isolated ${r.iso.toFixed(1)}`);
 });
 console.log(`\n${n} Arabic video tests passed${failed ? `, ${failed} FAILED` : ''} — frames in output/arabic-video/`);
+// stop the servers first: after a render they keep writing (its thumbnails), and a folder deleted under a
+// running server fails with ENOTEMPTY or comes back
+await Promise.all(procs.map((p) => (p.exitCode !== null || p.signalCode ? null : new Promise((r) => { const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, 10000); p.once('exit', () => { clearTimeout(t); r(); }); p.kill(); }))));
 fs.rmSync(TMP, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);

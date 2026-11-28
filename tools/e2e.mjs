@@ -167,6 +167,30 @@ async function main() {
   fs.copyFileSync(video, path.join(ROOT, 'output', `${OUT_NAME}.mp4`));
   fs.copyFileSync(path.join(dir, 'contact.jpg'), path.join(ROOT, 'output', `${OUT_NAME}-contact.jpg`));
 
+  // --- thumbnails: three 1280×720 JPEG designs from the finished video ---------------------
+  await waitFor('thumbnails', async () => { const t = (await api(`/api/projects/${p.id}`)).thumbnails; if (t?.status === 'error') throw Object.assign(new Error(t.error), { fatal: true }); return t?.status === 'done'; }, 60000);
+  const th = (await api(`/api/projects/${p.id}`)).thumbnails;
+  const jpgSize = (buf) => { for (let i = 2; i < buf.length - 9;) { if (buf[i] !== 0xff) return null; const m = buf[i + 1], len = buf.readUInt16BE(i + 2); if (m >= 0xc0 && m <= 0xc3) return [buf.readUInt16BE(i + 7), buf.readUInt16BE(i + 5)]; i += 2 + len; } return null; };
+  const thumbBufs = await Promise.all(th.options.map(async (o) => Buffer.from(await (await fetch(`${BASE}/api/projects/${p.id}/files/${o.file}`)).arrayBuffer())));
+  check('thumbnails: made after the render — 3 designs, 1280×720 JPEG under 2 MB, title from the script',
+    th.options.length === 3 && th.options.map((o) => o.variant).join() === 'frame,bold,split' && th.chosen === 0 && th.text === proj.script.title
+      && thumbBufs.every((b) => b[0] === 0xff && b[1] === 0xd8 && b.length < 2 * 1024 * 1024 && String(jpgSize(b)) === '1280,720'),
+    thumbBufs.map((b) => `${Math.round(b.length / 1024)} KB`).join(' · '));
+  // a new text (one word marked) makes new designs; then the third design is chosen
+  await api(`/api/projects/${p.id}/thumbnails`, { method: 'POST', body: JSON.stringify({ text: 'ليه *السما* زرقا؟' }) });
+  await waitFor('new thumbnails', async () => { const t = (await api(`/api/projects/${p.id}`)).thumbnails; return t.status === 'done' && t.at !== th.at; }, 60000);
+  const thData = await api(`/api/projects/${p.id}/thumb-data`);
+  check('thumbnails: the *marked* word is the highlighted one', JSON.stringify(thData.runs) === JSON.stringify([{ text: 'ليه ', hi: false }, { text: 'السما', hi: true }, { text: ' زرقا؟', hi: false }]));
+  // a 70-letter word with no space cannot wrap: it is allowed to break instead of overflowing the picture
+  const before = (await api(`/api/projects/${p.id}`)).thumbnails.at;
+  await api(`/api/projects/${p.id}/thumbnails`, { method: 'POST', body: JSON.stringify({ text: 'W'.repeat(70) }) });
+  const longT = await waitFor('long-word thumbnails', async () => { const t = (await api(`/api/projects/${p.id}`)).thumbnails; return t.status !== 'running' && (t.at !== before || t.status === 'error') && t; }, 60000);
+  check('thumbnails: a long word with no space still makes all three designs', longT.status === 'done' && longT.options.length === 3, longT.error || '');
+  const bad = await fetch(`${BASE}/api/projects/${p.id}/thumbnail`, { method: 'PUT', headers: { Origin: BASE, 'Content-Type': 'application/json' }, body: JSON.stringify({ choice: 5 }) });
+  check('thumbnails: choosing a design that does not exist is refused', bad.status === 400);
+  await api(`/api/projects/${p.id}/thumbnail`, { method: 'PUT', body: JSON.stringify({ choice: 2 }) });
+  const chosenBytes = fs.statSync(path.join(dir, 'thumb-3.jpg')).size;
+
   // --- YouTube: link (OAuth + PKCE, mocked consent) → publish → unlink -------------------
   const ytBefore = await api('/api/youtube');
   check('youtube: not configured/linked by default', !ytBefore.configured && !ytBefore.linked);
@@ -190,6 +214,20 @@ async function main() {
   check('youtube: video uploaded (resumable, chunked) with title/#shorts/privacy', pub.url?.startsWith('https://youtu.be/') && last.bytes === fs.statSync(video).size && last.chunks > 1
     && last.meta.snippet.title.includes(proj.script.title) && last.meta.snippet.title.includes('#shorts') && last.meta.status.privacyStatus === 'unlisted' && last.mp4 === 'ftyp',
     `${pub.url} · ${last.chunks} chunks · ${last.meta.status.privacyStatus}`);
+  // publish.status is "done" as soon as the video is up; the thumbnail request follows it
+  await waitFor('thumbnail on YouTube', async () => { const t = (await api(`/api/projects/${p.id}`)).publish.thumbnail; if (t?.error) throw Object.assign(new Error(t.error), { fatal: true }); return t?.file === 'thumb-3.jpg'; }, 30000);
+  Object.assign(pub, (await api(`/api/projects/${p.id}`)).publish);
+  const ytThumb = await (await fetch(`http://127.0.0.1:${MOCK_PORT}/yt/_thumb`)).json();
+  check('youtube: the chosen thumbnail is set on the uploaded video', ytThumb?.videoId === pub.videoId && ytThumb.bytes === chosenBytes && ytThumb.type === 'image/jpeg' && pub.thumbnail?.file === 'thumb-3.jpg',
+    `${ytThumb?.videoId} · ${ytThumb?.bytes} B`);
+  // a channel without phone verification: YouTube refuses the thumbnail, the video stays published, the reason is shown
+  await fetch(`http://127.0.0.1:${MOCK_PORT}/yt/_control`, { method: 'POST', body: JSON.stringify({ thumbForbidden: true }) });
+  const refused = await fetch(`${BASE}/api/projects/${p.id}/thumbnail`, { method: 'PUT', headers: { Origin: BASE, 'Content-Type': 'application/json' }, body: JSON.stringify({ choice: 1 }) });
+  const refusedMsg = (await refused.json()).error || '';
+  const pubAfter = (await api(`/api/projects/${p.id}`)).publish;
+  check('youtube: a refused thumbnail keeps the video published; the choice request reports why',
+    refused.status === 409 && /موثّقة/.test(refusedMsg) && pubAfter.status === 'done' && /موثّقة/.test(pubAfter.thumbnail?.error || ''), refusedMsg);
+  await fetch(`http://127.0.0.1:${MOCK_PORT}/yt/_control`, { method: 'POST', body: JSON.stringify({ thumbForbidden: false }) });
   await api('/api/youtube', { method: 'DELETE' });
   check('youtube: unlink removes the stored token', !(await api('/api/youtube')).linked);
 

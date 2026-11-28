@@ -1,7 +1,7 @@
 // Reel Studio — UI shell (vanilla JS modules, RTL Arabic). All LLM/user text is inserted escaped.
 import { $, esc, api, toast, diffHtml, act as actToast } from './ui.js';
 import { mountEditor } from './editor.js';
-import { mountGraph, STAGE_LABEL, forgetView, refreshServices } from './graph.js';
+import { mountGraph, STAGE_LABEL, VARIANT_LABEL, forgetView, refreshServices } from './graph.js';
 import { mountLibrary } from './views/library.js';
 import { mountFonts } from './views/fonts.js';
 import { mountVoice } from './views/voice.js';
@@ -92,7 +92,16 @@ function openProject(id) {
     // don't wipe a field the user is typing in; re-render when they leave it
     const ae = document.activeElement;
     if (!first && ae && $('#stagePanel')?.contains(ae) && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && ae.type !== 'file') {
-      ae.addEventListener('blur', () => render(), { once: true });
+      ae.addEventListener('blur', (ev) => {
+        // leaving the field for a button in the panel: rebuild after that button's click (or when it is left), or
+        // the click would land on a button the rebuild already removed
+        const next = ev.relatedTarget;
+        if (next?.tagName === 'BUTTON' && $('#stagePanel')?.contains(next)) {
+          const later = () => setTimeout(() => render(), 0);
+          next.addEventListener('click', later, { once: true });
+          next.addEventListener('blur', later, { once: true });
+        } else render();
+      }, { once: true });
       loadProjects();
       return;
     }
@@ -166,7 +175,7 @@ function refreshGraph(p) {
   const focus = focusedIn(host);
   graph?.destroy();
   graph = mountGraph(host, p, { selected: selStage, onSelect: selectStage, onOpen: openStage, onApproval: setApproval, onPublishAuto: setPublishAuto,
-    onConnect: () => openSettings('youtube').catch((e) => toast(e.message, 'bad')) });
+    onConnect: () => openSettings('youtube').catch((e) => toast(e.message, 'bad')), onThumb: chooseThumb });
   patchRun(p); // the run button lives in the new canvas: create it before focus goes back to it
   if (focus) host.querySelector(focus)?.focus();
 }
@@ -221,6 +230,12 @@ async function canvasWrite(req) {
   const r = await act(req);
   if (r === undefined) graph?.resync();
   return r;
+}
+const thumbDraft = new Map(); // project id → thumbnail text typed but not sent yet
+/** pick a thumbnail design (canvas or render panel); on a published video it also replaces the one on YouTube */
+function chooseThumb(k) {
+  const pid = current.id;
+  return canvasWrite(() => api(`/api/projects/${pid}/thumbnail`, { method: 'PUT', body: JSON.stringify({ choice: k }) }));
 }
 function setPublishAuto(on) {
   const pid = current.id;
@@ -371,6 +386,17 @@ function renderStagePanel() {
     }
   }
   if (s === 'render' && p.render) {
+    // thumbnails: made from the video after every render; the chosen one is uploaded with the video
+    const t = p.thumbnails || {}, tv = encodeURIComponent(t.at || '');
+    html += `<div class="thumbs" id="thumbSection"><h4>الصورة المصغّرة (يوتيوب)</h4>
+      <div class="row2"><input id="thumbText" maxlength="70" dir="auto" value="${esc((thumbDraft.get(p.id) ?? t.text ?? p.script?.title ?? '').slice(0, 70))}" aria-label="النص اللي على الصورة المصغّرة">
+        <button id="btnThumbs" ${t.status === 'running' ? 'disabled' : ''}>${t.status === 'running' ? 'بيتعمل…' : '↻ اعمل التصميمات'}</button></div>
+      <p class="hint">حط كلمة بين نجمتين (مثلاً: ليه *السما* زرقا؟) عشان تتلوّن؛ من غير نجوم آخر كلمة هي اللي بتتلوّن. المختارة بتترفع مع الفيديو، ولو الفيديو اتنشر بالفعل بتتغيّر على يوتيوب كمان.</p>
+      ${t.status === 'error' ? `<p class="err">${esc(t.error)}</p>` : ''}
+      ${t.status === 'done' ? `<div class="thumbgrid" role="group" aria-label="التصميمات">${t.options.map((o, i) => `<button type="button" class="thumbopt${i === (t.chosen ?? 0) ? ' on' : ''}" data-thumb="${i}" aria-pressed="${i === (t.chosen ?? 0)}">
+          <img src="${file(o.file).replace(/\?v=.*$/, '')}?v=${tv}" alt="${esc(VARIANT_LABEL[o.variant] || o.variant)}"><span>${esc(VARIANT_LABEL[o.variant] || o.variant)}${i === (t.chosen ?? 0) ? ' ✔' : ''}</span></button>`).join('')}</div>
+        <div class="tools"><a class="btnlink" href="${file(t.options[t.chosen ?? 0].file).replace(/\?v=.*$/, '')}?v=${tv}" download="${esc(p.id)}-thumbnail.jpg">⬇ تحميل المختارة</a></div>` : ''}
+      ${p.publish?.thumbnail?.error ? `<p class="err">${esc(p.publish.thumbnail.error)}</p>` : ''}</div>`;
     const pb = p.publish || { status: 'idle', log: [] };
     html += '<div class="publish"><h4>النشر على يوتيوب</h4>';
     if (pb.status === 'done') html += '<p>✔ اتنشر (' + esc(pb.privacy) + ') على «' + esc(pb.channel?.title || '') + '»: <a href="' + esc(pb.url) + '" target="_blank" rel="noopener">' + esc(pb.url) + '</a></p>';
@@ -386,6 +412,14 @@ function renderStagePanel() {
   el.innerHTML = html;
   if (s === 'render' && !p.render && st.status !== 'running') loadEstimate(p.id);
   bindStageButtons();
+  // what the user typed survives a re-render (a state event while they type re-renders on blur) until it is sent
+  $('#thumbText')?.addEventListener('input', (e) => thumbDraft.set(p.id, e.target.value));
+  $('#btnThumbs')?.addEventListener('click', async () => {
+    const sent = $('#thumbText').value;
+    const r = await act(() => api(`/api/projects/${p.id}/thumbnails`, { method: 'POST', body: JSON.stringify({ text: sent }) }));
+    if (r !== undefined && thumbDraft.get(p.id) === sent) thumbDraft.delete(p.id); // keep what was typed after sending
+  });
+  document.querySelectorAll('[data-thumb]').forEach((b) => b.addEventListener('click', () => chooseThumb(Number(b.dataset.thumb))));
   $('#btnPublish')?.addEventListener('click', async () => {
     const priv = $('#pubPrivacy').value;
     if (priv === 'public' && !confirm('هيتنشر Public على قناتك. متأكد؟')) return;
@@ -399,20 +433,26 @@ function renderStagePanel() {
   $('#optPublish')?.addEventListener('change', (e) => act(() => api('/api/projects/' + p.id + '/options', { method: 'PUT', body: JSON.stringify({ publish: e.target.checked }) })));
   document.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => { selStage = b.dataset.goto; userPicked = true; render(); }));
   document.querySelectorAll('[data-arop]').forEach((b) => b.addEventListener('click', async () => {
-    const op = b.dataset.arop, text = $('#edText').value, box = $('#arProposal');
+    const op = b.dataset.arop, text = $('#edText').value, first = $('#arProposal');
+    // the panel may be rebuilt while the request runs (a state event deferred until this click): write the result to
+    // the box on screen — but only in the same project and stage; a late result never shows up somewhere else
+    const box = () => (first.isConnected ? first : current?.id === p.id && selStage === 'script' ? $('#arProposal') : null);
     if (op === 'analyze') {
       const r = await act(() => api('/api/arabic/analyze', { method: 'POST', body: JSON.stringify({ text }) }));
-      if (r) box.innerHTML = `<p class="hint">اللهجة: <b>${esc(r.label)}</b> · ${r.words} كلمة · ${r.sentences.length} جملة · ${r.latinTerms} مصطلح إنجليزي</p>`;
+      const el = box();
+      if (r && el) el.innerHTML = `<p class="hint">اللهجة: <b>${esc(r.label)}</b> · ${r.words} كلمة · ${r.sentences.length} جملة · ${r.latinTerms} مصطلح إنجليزي</p>`;
       return;
     }
-    b.disabled = true; box.innerHTML = '<p class="hint">بيشتغل…</p>';
+    b.disabled = true; first.innerHTML = '<p class="hint">بيشتغل…</p>';
     const r = await act(() => api('/api/arabic/' + op, { method: 'POST', body: JSON.stringify({ text }) }));
     b.disabled = false;
-    if (!r) { box.innerHTML = ''; return; }
-    box.innerHTML = `<div class="proposal"><div class="diff" dir="auto">${diffHtml(r.diff)}</div>${r.warnings?.length ? `<p class="warn">${r.warnings.map(esc).join('<br>')}</p>` : ''}
+    const el = box();
+    if (!el) return;
+    if (!r) { el.innerHTML = ''; return; }
+    el.innerHTML = `<div class="proposal"><div class="diff" dir="auto">${diffHtml(r.diff)}</div>${r.warnings?.length ? `<p class="warn">${r.warnings.map(esc).join('<br>')}</p>` : ''}
       <div class="tools"><button class="primary" id="arApply">طبّق على السكريبت</button><button id="arDiscard">تجاهل</button><span class="hint">بعد التطبيق دوس «حفظ التعديل».</span></div></div>`;
-    $('#arApply').addEventListener('click', () => { $('#edText').value = r.text; box.innerHTML = ''; toast('اتطبق — راجع ودوس حفظ'); });
-    $('#arDiscard').addEventListener('click', () => { box.innerHTML = ''; });
+    el.querySelector('#arApply').addEventListener('click', () => { $('#edText').value = r.text; el.innerHTML = ''; toast('اتطبق — راجع ودوس حفظ'); });
+    el.querySelector('#arDiscard').addEventListener('click', () => { el.innerHTML = ''; });
   }));
   $('#saveScript')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/stages/script`, { method: 'PUT', body: JSON.stringify({ title: $('#edTitle').value, text: $('#edText').value, sources: $('#edSources').value.split('\n').map((x) => x.trim()).filter(Boolean) }) })));
   $('#saveTiming')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/stages/timing`, { method: 'PUT', body: JSON.stringify({ words: p.words.map((w) => ({ start: Number($(`[data-w="${w.i}"]`).value) })) }) })));
