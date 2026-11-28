@@ -601,8 +601,9 @@ export function generateThumbnails(id, { text } = {}) {
       save(p);
       return p.thumbnails;
     } catch (e) {
-      p.thumbnails = { ...(p.thumbnails || prev), status: 'error', error: e.message };
-      try { log(p, 'render', `✖ الصورة المصغّرة: ${e.message}`); save(p); } catch {}
+      const msg = String(e.message || e).split('\n')[0].slice(0, 300); // Playwright appends the whole browser log
+      p.thumbnails = { ...(p.thumbnails || prev), status: 'error', error: msg };
+      try { log(p, 'render', `✖ الصورة المصغّرة: ${msg}`); save(p); } catch {}
       throw e;
     } finally { if (thumbing.get(id) === job) thumbing.delete(id); }
   })();

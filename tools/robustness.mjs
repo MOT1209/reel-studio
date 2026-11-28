@@ -170,5 +170,8 @@ function STAGES_IDLE(p) { return ['voice', 'timing', 'storyboard', 'render'].eve
 
 stall.close();
 console.log(`\n${n} robustness tests passed${failed ? `, ${failed} FAILED` : ''}`);
+// stop the servers first: after a render they keep writing (its thumbnails), and a folder deleted under a
+// running server fails with ENOTEMPTY or comes back
+await Promise.all(procs.map((p) => (p.exitCode !== null || p.signalCode ? null : new Promise((r) => { const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, 10000); p.once('exit', () => { clearTimeout(t); r(); }); p.kill(); }))));
 fs.rmSync(TMP, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);
