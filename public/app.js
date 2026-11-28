@@ -114,7 +114,7 @@ function openProject(id) {
   });
   es.addEventListener('progress', (ev) => {
     const pg = JSON.parse(ev.data);
-    if (pg.stage === 'publish') { const b = $('#pubBar'); if (b) b.style.width = pg.frame + '%'; return; }
+    if (pg.stage === 'publish') { const b = $('#pubBar'); if (b) b.style.width = pg.frame + '%'; graph?.setProgress(pg.frame, 'publish'); return; }
     live.progress = pg;
     const pct = (100 * live.progress.frame) / live.progress.total;
     graph?.setProgress(pct);
@@ -192,8 +192,10 @@ function buildShell(p) {
     act(() => api(`/api/projects/${current.id}/approvals`, { method: 'PUT', body: JSON.stringify(Object.fromEntries(STAGES.map((s) => [s, b.dataset.pall]))) }))));
   $('#btnDelete').addEventListener('click', async () => {
     if (!confirm('تحذف المشروع ده وكل ملفاته؟')) return;
-    await act(() => api(`/api/projects/${current.id}`, { method: 'DELETE' }));
-    forgetView(current.id);
+    const pid = current.id;
+    // a refused delete keeps the project, its canvas layout and the open view
+    if ((await act(() => api(`/api/projects/${pid}`, { method: 'DELETE' }))) === undefined) return;
+    forgetView(pid);
     closeEditor(); if (es) es.close(); current = null; shellPid = null; graph?.destroy(); graph = null;
     $('#main').innerHTML = '<div class="empty">اتحذف.</div>'; loadProjects();
   });
@@ -213,11 +215,19 @@ function patchRun(p) {
   if (slot.dataset.h === html) return; // unchanged: keep the button (and its keyboard focus)
   slot.dataset.h = html; slot.innerHTML = html; bindRunBtns(p);
 }
+// a canvas switch shows the new value at once; if the server refuses it, put the switch back to the saved value
+async function canvasWrite(req) {
+  const r = await act(req);
+  if (r === undefined) graph?.resync();
+  return r;
+}
 function setPublishAuto(on) {
-  return act(() => api(`/api/projects/${current.id}/options`, { method: 'PUT', body: JSON.stringify({ publish: on }) }));
+  const pid = current.id;
+  return canvasWrite(() => api(`/api/projects/${pid}/options`, { method: 'PUT', body: JSON.stringify({ publish: on }) }));
 }
 function setApproval(stage, wait) {
-  return act(() => api(`/api/projects/${current.id}/approvals`, { method: 'PUT', body: JSON.stringify({ [stage]: wait ? 'wait' : 'auto' }) }));
+  const pid = current.id;
+  return canvasWrite(() => api(`/api/projects/${pid}/approvals`, { method: 'PUT', body: JSON.stringify({ [stage]: wait ? 'wait' : 'auto' }) }));
 }
 
 function render() {

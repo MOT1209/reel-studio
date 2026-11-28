@@ -206,8 +206,8 @@ export function mountGraph(host, p, { selected = null, onSelect = () => {}, onOp
     const node = e.target.closest('.gnode');
     if (node && mode === 'select') {
       if (e.target.closest(CONTROLS)) return;
-      const at = pos[node.dataset.key] || model.nodes.find((n) => n.key === node.dataset.key)?.def || { x: node.offsetLeft, y: node.offsetTop };
-      drag = { kind: 'node', key: node.dataset.key, el: node, x: e.clientX, y: e.clientY, ox: at.x, oy: at.y, moved: false };
+      // start from where the node is drawn (a node hung under another one is not at its default position)
+      drag = { kind: 'node', key: node.dataset.key, el: node, x: e.clientX, y: e.clientY, ox: node.offsetLeft, oy: node.offsetTop, moved: false };
     } else {
       if (node && e.target.closest(CONTROLS)) return;
       drag = { kind: 'pan', x: e.clientX, y: e.clientY, tx: v.tx, ty: v.ty, moved: false };
@@ -337,11 +337,13 @@ export function mountGraph(host, p, { selected = null, onSelect = () => {}, onOp
       drawEdges();
       return true;
     },
-    /** the render node's bar, from SSE `progress` */
-    setProgress(pct) {
-      const bar = host.querySelector('[data-gprog]');
+    /** the render node's bar (or the publish node's, for `publish`), from SSE `progress` */
+    setProgress(pct, which = 'render') {
+      const bar = host.querySelector(which === 'publish' ? '[data-gpubprog]' : '[data-gprog]');
       if (bar) bar.style.width = clamp(pct, 0, 100).toFixed(1) + '%';
     },
+    /** put the switches and contents back to the project as it is (after a write the server refused) */
+    resync() { for (const n of model.nodes) paintNode(n); },
     destroy() {
       alive = false;
       ro?.disconnect();
@@ -451,6 +453,7 @@ function nodeHtml(n, p, selected) {
   const openTo = n.key === 'publish' ? 'render' : n.stage;
   const open = openTo ? `<button type="button" class="gopen" data-open="${openTo}" aria-label="افتح ${esc(n.label)}">${svg('open', 13)} فتح</button>` : '';
   // nodes with a stage are focusable groups (not buttons: they contain the Auto switch and the open button)
+  const body = bodyHtml(n, p, {});
   const attrs = n.stage ? `data-stage="${n.stage}" role="group" tabindex="0" aria-current="${selected === n.stage}"` : 'role="group"';
   return `<div class="${nodeClass(n, selected)}" data-key="${n.key}" ${attrs} aria-label="${esc(n.label)}" style="${style}">
     ${n.key === 'script' || n.key === 'editor' ? '' : '<span class="gport in" aria-hidden="true"></span>'}
@@ -462,12 +465,12 @@ function nodeHtml(n, p, selected) {
       <span class="badge ${n.status}">${STATUS[n.status] || ''}</span>
       ${sw}
     </div>
-    <div class="gbody" data-gbody>${bodyHtml(n, p, {})}</div>
+    <div class="gbody" data-gbody data-h="${hashStr(body)}">${body}</div>
     <div class="gfoot"><span class="gmeta">${esc(n.meta)}</span>${open}</div>
   </div>`;
 }
 
-const fileUrl = (p, name) => `/api/projects/${encodeURIComponent(p.id)}/files/${name}?v=${encodeURIComponent(p.render?.file || p.updatedAt || '')}`;
+const fileUrl = (p, name) => `/api/projects/${encodeURIComponent(p.id)}/files/${name}?v=${encodeURIComponent(p.render?.at || p.updatedAt || '')}`;
 
 function bodyHtml(n, p, { svc = null, previewOn = false } = {}) {
   const empty = (t) => `<p class="gempty">${esc(t)}</p>`;
@@ -520,7 +523,7 @@ function bodyHtml(n, p, { svc = null, previewOn = false } = {}) {
     case 'publish': {
       const pb = p.publish || {};
       if (pb.status === 'done') return `<p class="gsmall">اتنشر (${esc(pb.privacy || '')}) على «${esc(pb.channel?.title || '')}»</p>${pb.url ? `<a class="glink" href="${esc(pb.url)}" target="_blank" rel="noopener" dir="ltr">${esc(pb.url)}</a>` : ''}`;
-      if (pb.status === 'running') return `<div class="gprog"><i style="width:${Math.round((pb.progress || 0) * 100)}%"></i></div><p class="gempty">بيرفع على يوتيوب…</p>`;
+      if (pb.status === 'running') return `<div class="gprog"><i data-gpubprog style="width:${Math.round((pb.progress || 0) * 100)}%"></i></div><p class="gempty">بيرفع على يوتيوب…</p>`;
       if (pb.status === 'error') return `<p class="gerr">${esc(pb.error || 'فشل الرفع')}</p>`;
       if (svc && !svc.yt?.linked) return `<p class="gsmall">اربط قناتك على يوتيوب مرة واحدة، وبعدها أي فيديو خلصان يتنشر بضغطة (أو لوحده لو Auto شغال).</p><button type="button" class="gconnect" data-gconnect>اربط قناتك</button>`;
       if (svc?.yt?.linked) return `<p class="gsmall">مربوط بـ «${esc(svc.yt.channel?.title || 'قناتك')}»${p.render ? ' — افتح عشان تنشر.' : '.'}</p>`;

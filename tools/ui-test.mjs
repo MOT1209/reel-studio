@@ -380,6 +380,8 @@ try {
     assert.equal(await page.getAttribute('.gnode[data-key="timing"]', 'aria-current'), 'true');
 
     const head = await page.$('.gnode[data-key="voice"] .gname');
+    // "فتح" scrolled the panel up: bring the node back on screen (and let the smooth scroll settle) before dragging
+    await head.scrollIntoViewIfNeeded(); await sleep(400);
     const b = await head.boundingBox();
     const top0 = await page.$eval('.gnode[data-key="voice"]', (e) => e.offsetTop);
     await page.mouse.move(b.x + 4, b.y + 4); await page.mouse.down(); await page.mouse.move(b.x + 4, b.y + 124, { steps: 6 }); await page.mouse.up();
