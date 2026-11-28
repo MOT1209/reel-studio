@@ -167,6 +167,7 @@ function refreshGraph(p) {
   graph?.destroy();
   graph = mountGraph(host, p, { selected: selStage, onSelect: selectStage, onOpen: openStage, onApproval: setApproval, onPublishAuto: setPublishAuto,
     onConnect: () => openSettings('youtube').catch((e) => toast(e.message, 'bad')) });
+  patchRun(p); // the run button lives in the new canvas: create it before focus goes back to it
   if (focus) host.querySelector(focus)?.focus();
 }
 

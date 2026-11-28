@@ -166,13 +166,15 @@ export function mountGraph(host, p, { selected = null, onSelect = () => {}, onOp
   const fit = () => {
     const w = vw.clientWidth || 1, h = vw.clientHeight || 1, b = bounds();
     const top = 56, bottom = 64, side = 24; // keep clear of the service bar and the toolbar
-    const s = clamp(Math.min((w - side * 2) / b.w, (h - top - bottom) / b.h, 1), 0.3, 1);
+    // fit shows every node, however small that makes them (a phone canvas needs ~0.2); never zooms in past 100%
+    const s = clamp(Math.min((w - side * 2) / b.w, (h - top - bottom) / b.h, 1), 0.05, 1);
+    v.fitS = s;
     v.s = s; v.tx = (w - b.w * s) / 2 - b.x * s; v.ty = top + (h - top - bottom - b.h * s) / 2 - b.y * s;
     v.touched = false; v.fitW = w;
     apply();
   };
   const zoomAt = (px, py, k) => {
-    const s2 = clamp(v.s * k, 0.25, 1.8);
+    const s2 = clamp(v.s * k, Math.min(0.25, v.fitS || 0.25), 1.8); // zooming out can always reach the fit-all view
     const wx = (px - v.tx) / v.s, wy = (py - v.ty) / v.s;
     v.s = s2; v.tx = px - wx * s2; v.ty = py - wy * s2; v.touched = true; apply();
   };
