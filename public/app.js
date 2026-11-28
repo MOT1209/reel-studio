@@ -147,6 +147,7 @@ let shellPid = null; // which project the shell (header + canvas host + body slo
 function focusedIn(host) {
   const a = document.activeElement;
   if (!a || !host.contains(a)) return null;
+  if (a.id) return '#' + CSS.escape(a.id);
   if (a.dataset?.stage) return `.gnode[data-stage="${a.dataset.stage}"]`;
   if (a.dataset?.auto) return `[data-auto="${a.dataset.auto}"]`;
   if (a.dataset?.open) return `[data-open="${a.dataset.open}"]`;
@@ -178,7 +179,6 @@ function buildShell(p) {
         <div class="sub" id="psub"></div>
       </div>
       <div class="btns">
-        <span id="runBtns"></span>
         <button class="ghost small" data-pall="auto" title="كل المراحل تكمّل لوحدها">كله تلقائي</button>
         <button class="ghost small" data-pall="wait" title="كل مرحلة تستنى موافقتك">كله بموافقتي</button>
         <button id="btnDelete" class="ghost danger">حذف</button>
@@ -204,8 +204,14 @@ function patchShell(p) {
   if (title) title.textContent = p.script?.title || p.topic;
   const sub = $('#psub');
   if (sub) sub.innerHTML = `${esc(p.topic)} · ${p.seconds === 'auto' ? 'مدة أوتو' : p.seconds >= 90 ? Math.round(p.seconds / 60) + ' دقيقة' : p.seconds + ' ثانية'}${p.chapters?.length ? ` · ${p.chapters.length} فصول (${p.chapterProgress?.done || 0} خلصوا)` : ''} · ${p.voiceMode === 'upload' ? 'صوت مرفوع' : 'ElevenLabs'} · <span class="mono">${esc(p.id)}</span>`;
-  const btns = $('#runBtns');
-  if (btns) { btns.innerHTML = runBtns(p); bindRunBtns(p); }
+}
+/** ▶ run / ■ cancel live in the canvas' top bar (the slot is re-created when the canvas remounts) */
+function patchRun(p) {
+  const slot = document.querySelector('#graphHost [data-grun]');
+  if (!slot) return;
+  const html = runBtns(p);
+  if (slot.dataset.h === html) return; // unchanged: keep the button (and its keyboard focus)
+  slot.dataset.h = html; slot.innerHTML = html; bindRunBtns(p);
 }
 function setPublishAuto(on) {
   return act(() => api(`/api/projects/${current.id}/options`, { method: 'PUT', body: JSON.stringify({ publish: on }) }));
@@ -219,12 +225,13 @@ function render() {
   if (!p) return;
   // the editor keeps its own state (and its preview iframe): only refresh the chrome around it
   if (selStage === 'editor' && editor?.pid === p.id && $('#editorHost')) {
-    patchShell(p); refreshGraph(p);
+    patchShell(p); refreshGraph(p); patchRun(p);
     return;
   }
   if (shellPid !== p.id || !$('#phead')) buildShell(p);
   patchShell(p);
   refreshGraph(p);
+  patchRun(p);
   const layout = document.querySelector('.layout');
   if (selStage === 'editor') {
     layout?.classList.add('wide-editor'); // the editor needs the full width
@@ -244,7 +251,8 @@ function render() {
     renderStagePanel();
   }
 }
-const runBtns = (p) => (p.running ? `<button id="btnCancel" class="danger">■ إلغاء (${STAGE_AR[p.running]})</button>` : `<button id="btnRun" class="primary">▶ كمّل</button>`);
+const runBtns = (p) => (p.running ? `<button type="button" id="btnCancel" class="danger">■ إلغاء (${STAGE_AR[p.running]})</button>`
+  : `<button type="button" id="btnRun" class="primary">▶ ${STAGES.every((s) => (p.stages[s]?.status || 'idle') === 'idle') ? 'تشغيل' : 'كمّل'}</button>`);
 function bindRunBtns(p) {
   $('#btnRun')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/run`, { method: 'POST' })));
   $('#btnCancel')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/cancel`, { method: 'POST' })));
@@ -496,7 +504,12 @@ async function openSettings(tab = 'keys') {
   loadStyle().catch((e) => { $('#settingsErr').textContent = e.message; });
 }
 // a key saved or YouTube linked in the dialog changes the canvas' service dots and publish node
-dlg.addEventListener('close', () => { refreshServices(); if (current && graph) { graph.destroy(); graph = null; refreshGraph(current); } });
+dlg.addEventListener('close', () => { refreshServices(); if (current && graph) { graph.destroy(); graph = null; refreshGraph(current); patchRun(current); } });
+// the rail's "جديد": open the projects view and put the cursor in the new-reel topic
+$('#railNew')?.addEventListener('click', () => {
+  if (!location.hash.startsWith('#/projects')) location.hash = '#/projects';
+  setTimeout(() => { const t = $('#topic'); t?.scrollIntoView({ block: 'center' }); t?.focus(); }, 0);
+});
 field('audio.sfxVolume').addEventListener('input', (e) => { $('#sfxVal').textContent = Math.round(e.target.value * 100) + '%'; });
 $('#btnSettings').addEventListener('click', () => openSettings().catch((e) => alert(e.message)));
 

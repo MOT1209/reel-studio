@@ -94,7 +94,7 @@ export function mountGraph(host, p, { selected = null, onSelect = () => {}, onOp
         ${model.nodes.map((n) => nodeHtml(n, p, selected)).join('')}
       </div>
     </div>
-    <div class="gsvc" data-gsvc aria-label="الخدمات المتصلة"><span class="gsvc-t">الخدمات</span></div>
+    <div class="gtop"><span class="grun" data-grun></span><div class="gsvc" data-gsvc aria-label="الخدمات المتصلة"><span class="gsvc-t">الخدمات</span></div></div>
     <div class="gtools" role="toolbar" aria-label="أدوات المخطط">
       <button type="button" class="gtool on" data-gmode="select" aria-pressed="true" aria-label="تحديد وسحب النودز" title="تحديد وسحب النودز">${svg('pointer')}</button>
       <button type="button" class="gtool" data-gmode="hand" aria-pressed="false" aria-label="تنقل باليد" title="تنقل باليد">${svg('hand')}</button>
