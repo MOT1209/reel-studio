@@ -433,20 +433,26 @@ function renderStagePanel() {
   $('#optPublish')?.addEventListener('change', (e) => act(() => api('/api/projects/' + p.id + '/options', { method: 'PUT', body: JSON.stringify({ publish: e.target.checked }) })));
   document.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => { selStage = b.dataset.goto; userPicked = true; render(); }));
   document.querySelectorAll('[data-arop]').forEach((b) => b.addEventListener('click', async () => {
-    const op = b.dataset.arop, text = $('#edText').value, box = $('#arProposal');
+    const op = b.dataset.arop, text = $('#edText').value, first = $('#arProposal');
+    // the panel may be rebuilt while the request runs (a state event deferred until this click): write the result to
+    // the box on screen — but only in the same project and stage; a late result never shows up somewhere else
+    const box = () => (first.isConnected ? first : current?.id === p.id && selStage === 'script' ? $('#arProposal') : null);
     if (op === 'analyze') {
       const r = await act(() => api('/api/arabic/analyze', { method: 'POST', body: JSON.stringify({ text }) }));
-      if (r) box.innerHTML = `<p class="hint">اللهجة: <b>${esc(r.label)}</b> · ${r.words} كلمة · ${r.sentences.length} جملة · ${r.latinTerms} مصطلح إنجليزي</p>`;
+      const el = box();
+      if (r && el) el.innerHTML = `<p class="hint">اللهجة: <b>${esc(r.label)}</b> · ${r.words} كلمة · ${r.sentences.length} جملة · ${r.latinTerms} مصطلح إنجليزي</p>`;
       return;
     }
-    b.disabled = true; box.innerHTML = '<p class="hint">بيشتغل…</p>';
+    b.disabled = true; first.innerHTML = '<p class="hint">بيشتغل…</p>';
     const r = await act(() => api('/api/arabic/' + op, { method: 'POST', body: JSON.stringify({ text }) }));
     b.disabled = false;
-    if (!r) { box.innerHTML = ''; return; }
-    box.innerHTML = `<div class="proposal"><div class="diff" dir="auto">${diffHtml(r.diff)}</div>${r.warnings?.length ? `<p class="warn">${r.warnings.map(esc).join('<br>')}</p>` : ''}
+    const el = box();
+    if (!el) return;
+    if (!r) { el.innerHTML = ''; return; }
+    el.innerHTML = `<div class="proposal"><div class="diff" dir="auto">${diffHtml(r.diff)}</div>${r.warnings?.length ? `<p class="warn">${r.warnings.map(esc).join('<br>')}</p>` : ''}
       <div class="tools"><button class="primary" id="arApply">طبّق على السكريبت</button><button id="arDiscard">تجاهل</button><span class="hint">بعد التطبيق دوس «حفظ التعديل».</span></div></div>`;
-    $('#arApply').addEventListener('click', () => { $('#edText').value = r.text; box.innerHTML = ''; toast('اتطبق — راجع ودوس حفظ'); });
-    $('#arDiscard').addEventListener('click', () => { box.innerHTML = ''; });
+    el.querySelector('#arApply').addEventListener('click', () => { $('#edText').value = r.text; el.innerHTML = ''; toast('اتطبق — راجع ودوس حفظ'); });
+    el.querySelector('#arDiscard').addEventListener('click', () => { el.innerHTML = ''; });
   }));
   $('#saveScript')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/stages/script`, { method: 'PUT', body: JSON.stringify({ title: $('#edTitle').value, text: $('#edText').value, sources: $('#edSources').value.split('\n').map((x) => x.trim()).filter(Boolean) }) })));
   $('#saveTiming')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/stages/timing`, { method: 'PUT', body: JSON.stringify({ words: p.words.map((w) => ({ start: Number($(`[data-w="${w.i}"]`).value) })) }) })));
