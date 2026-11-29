@@ -37,6 +37,9 @@ procs.push(spawn('node', ['server/index.mjs'], { cwd: ROOT, stdio: 'ignore', env
 await up(`${MOCK}/media/_stats`); await up(`${BASE}/api/health`);
 const proj = await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: 'ليه السما لونها أزرق؟', seconds: 10, approvals: { script: 'auto', voice: 'auto', timing: 'auto', storyboard: 'wait', render: 'auto' } }) });
 for (let i = 0; i < 200; i++) { if ((await api(`/api/projects/${proj.id}`)).stages.storyboard.status === 'review') break; await sleep(300); }
+// a series, so the series panel (names, state chips, project list) is on the projects page the audit reads
+const series = await api('/api/series', { method: 'POST', body: JSON.stringify({ name: 'علوم في دقيقة', topics: ['ليه البحر مالح؟', 'ليه بنتاوب؟'], seconds: 10, approvals: { script: 'auto', voice: 'auto', timing: 'auto', storyboard: 'wait', render: 'auto' } }) });
+for (let i = 0; i < 300; i++) { if ((await api(`/api/series/${series.id}`)).counts.review === 2) break; await sleep(300); }
 
 /** runs inside the page: list accessibility problems among visible elements */
 const AUDIT = () => {

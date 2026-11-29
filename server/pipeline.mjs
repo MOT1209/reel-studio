@@ -87,10 +87,10 @@ export function getProject(id) {
 export function listProjects() {
   return fs.readdirSync(PROJECTS_DIR).filter(validId).map(getProject).filter(Boolean)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .map((p) => ({ id: p.id, topic: p.topic, title: p.script?.title || '', seconds: p.seconds, createdAt: p.createdAt, statuses: Object.fromEntries(STAGES.map((s) => [s, p.stages[s].status])), running: running.has(p.id), chapters: p.chapters?.length || null }));
+    .map((p) => ({ id: p.id, topic: p.topic, title: p.script?.title || '', seconds: p.seconds, createdAt: p.createdAt, statuses: Object.fromEntries(STAGES.map((s) => [s, p.stages[s].status])), running: running.has(p.id), chapters: p.chapters?.length || null, series: p.series || null }));
 }
 
-export function createProject({ topic, seconds = 30, approvals = {}, voiceMode = 'tts', options = {} }) {
+export function createProject({ topic, seconds = 30, approvals = {}, voiceMode = 'tts', options = {}, series = null }) {
   topic = String(topic || '').trim().slice(0, 300);
   if (!topic) throw httpError(400, 'topic is required');
   seconds = seconds === 'auto' ? 'auto' : Number(seconds);
@@ -114,6 +114,8 @@ export function createProject({ topic, seconds = 30, approvals = {}, voiceMode =
     edit: PLATFORMS[options.platform] ? { export: { platform: options.platform, aspect: PLATFORMS[options.platform].aspect, resolution: PLATFORMS[options.platform].resolution, fps: PLATFORMS[options.platform].fps } }
       : ['9:16', '1:1', '16:9', '4:5'].includes(options.aspect) ? { export: { aspect: options.aspect } } : {},
     publish: { status: 'idle', log: [] },
+    // part of a series (server/series.mjs): which one and where in it
+    series: series && typeof series.id === 'string' ? { id: series.id, name: String(series.name || '').slice(0, 60), index: Number(series.index) || 0, total: Number(series.total) || 0 } : null,
   };
   fs.mkdirSync(projectDir(id), { recursive: true });
   cache.set(id, p);
@@ -237,6 +239,29 @@ export function runPipeline(id) {
   return true;
 }
 
+/**
+ * Every start the user asks for (run, approve, re-run). A project in a series goes through the series queue
+ * (server/series.mjs registers it with setStarter), so it never runs next to the series' current project.
+ */
+let starter = null;
+export function setStarter(fn) { starter = fn; }
+export function startPipeline(id) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  return starter && p.series ? starter(id) : runPipeline(id);
+}
+
+/**
+ * Starts the pipeline (if it is not running already) and resolves when that run has settled: stopped at a review,
+ * failed, cancelled or done (thumbnails included). Used by the series queue to run projects one after another.
+ */
+export function runAndWait(id) {
+  runPipeline(id);
+  return running.get(id)?.promise || Promise.resolve();
+}
+/** true while the project's pipeline runs */
+export const isRunning = (id) => running.has(id);
+
 /** Stops every running pipeline and publish and waits for them (used by the graceful shutdown). */
 export async function shutdown() {
   // running stages AND uploads (auto-publish starts after the stage loop, manual ones are not in `running` at all)
@@ -279,7 +304,7 @@ export async function approve(id, stage) {
   p.stages[stage].status = 'done';
   log(p, stage, '✔ approved');
   save(p);
-  runPipeline(id);
+  startPipeline(id);
 }
 
 export async function rerun(id, stage) {
@@ -292,7 +317,7 @@ export async function rerun(id, stage) {
   resetFrom(p, stage);
   log(p, stage, '↻ re-run requested');
   save(p);
-  runPipeline(id);
+  startPipeline(id);
 }
 
 export function setApprovals(id, approvals) {
