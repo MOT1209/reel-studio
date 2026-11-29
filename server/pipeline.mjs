@@ -91,10 +91,10 @@ export function getProject(id) {
 export function listProjects() {
   return fs.readdirSync(PROJECTS_DIR).filter(validId).map(getProject).filter(Boolean)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .map((p) => ({ id: p.id, topic: p.topic, title: p.script?.title || '', seconds: p.seconds, createdAt: p.createdAt, statuses: Object.fromEntries(STAGES.map((s) => [s, p.stages[s].status])), running: running.has(p.id), chapters: p.chapters?.length || null }));
+    .map((p) => ({ id: p.id, topic: p.topic, title: p.script?.title || '', seconds: p.seconds, createdAt: p.createdAt, statuses: Object.fromEntries(STAGES.map((s) => [s, p.stages[s].status])), running: running.has(p.id), chapters: p.chapters?.length || null, series: p.series || null }));
 }
 
-export function createProject({ topic, seconds = 30, approvals = {}, voiceMode = 'tts', options = {} }) {
+export function createProject({ topic, seconds = 30, approvals = {}, voiceMode = 'tts', options = {}, series = null }) {
   topic = String(topic || '').trim().slice(0, 300);
   if (!topic) throw httpError(400, 'topic is required');
   seconds = seconds === 'auto' ? 'auto' : Number(seconds);
@@ -120,6 +120,8 @@ export function createProject({ topic, seconds = 30, approvals = {}, voiceMode =
     edit: PLATFORMS[options.platform] ? { export: { platform: options.platform, aspect: PLATFORMS[options.platform].aspect, resolution: PLATFORMS[options.platform].resolution, fps: PLATFORMS[options.platform].fps } }
       : ['9:16', '1:1', '16:9', '4:5'].includes(options.aspect) ? { export: { aspect: options.aspect } } : {},
     publish: { status: 'idle', log: [] },
+    // part of a series (server/series.mjs): which one and where in it
+    series: series && typeof series.id === 'string' ? { id: series.id, name: String(series.name || '').slice(0, 60), index: Number(series.index) || 0, total: Number(series.total) || 0 } : null,
   };
   fs.mkdirSync(projectDir(id), { recursive: true });
   cache.set(id, p);
@@ -181,7 +183,8 @@ function isChaptered(p) {
 }
 
 // ---- control -------------------------------------------------------------------
-export function runPipeline(id, { renderApproved = false } = {}) {
+const renderApproved = new Set(); // ids whose render was just approved: their next run applies the publishing mode
+export function runPipeline(id) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
   if (running.has(id)) return false;
@@ -193,6 +196,7 @@ export function runPipeline(id, { renderApproved = false } = {}) {
   const entry = { stage: null, controller: null };
   running.set(id, entry);
   const renderWasDone = p.stages.render.status === 'done';
+  const approvedRender = renderApproved.delete(id);
   entry.promise = (async () => {
     try {
       for (const stage of STAGES) {
@@ -240,10 +244,33 @@ export function runPipeline(id, { renderApproved = false } = {}) {
     if (p.stages.render.status === 'done' && !thumbsFresh(p) && !deleted.has(id)) await generateThumbnails(id).catch(() => {});
     if ((cancels.get(id) || 0) !== cancelsBefore || deleted.has(id)) return;
     // the publishing mode decides what happens next (manual: nothing; review: jobs wait; auto: jobs are queued)
-    if (p.stages.render.status === 'done' && (renderApproved || !renderWasDone)) Promise.resolve().then(() => Q.onRenderComplete(id)).catch((e) => slog('warn', 'publishing after render failed', { project: id, err: e.message }));
+    if (p.stages.render.status === 'done' && (approvedRender || !renderWasDone)) Promise.resolve().then(() => Q.onRenderComplete(id)).catch((e) => slog('warn', 'publishing after render failed', { project: id, err: e.message }));
   })();
   return true;
 }
+
+/**
+ * Every start the user asks for (run, approve, re-run). A project in a series goes through the series queue
+ * (server/series.mjs registers it with setStarter), so it never runs next to the series' current project.
+ */
+let starter = null;
+export function setStarter(fn) { starter = fn; }
+export function startPipeline(id) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  return starter && p.series ? starter(id) : runPipeline(id);
+}
+
+/**
+ * Starts the pipeline (if it is not running already) and resolves when that run has settled: stopped at a review,
+ * failed, cancelled or done (thumbnails included). Used by the series queue to run projects one after another.
+ */
+export function runAndWait(id) {
+  runPipeline(id);
+  return running.get(id)?.promise || Promise.resolve();
+}
+/** true while the project's pipeline runs */
+export const isRunning = (id) => running.has(id);
 
 /** Stops every running pipeline and publish and waits for them (used by the graceful shutdown). */
 export async function shutdown() {
@@ -255,9 +282,12 @@ export async function shutdown() {
 }
 
 const cancels = new Map(); // id → how many cancels were asked (the automatic publish after a render checks it did not change)
-/** Cancel = stop the pipeline (and the automatic publish it would start); queued publishing jobs have their own controls. */
+/** Cancel = stop the pipeline, the automatic publish it would start, and an upload under way. */
 export async function cancel(id) {
   cancels.set(id, (cancels.get(id) || 0) + 1);
+  // an upload under way (or about to start) stops with the pipeline, as before the queue; scheduled jobs and jobs
+  // waiting for review stay (they are cancelled from the publish panel)
+  await Q.cancelProjectJobs(id, { statuses: ['uploading', 'recovering', 'ready'] });
   return stopRun(id);
 }
 
@@ -286,7 +316,8 @@ export async function approve(id, stage) {
   p.stages[stage].status = 'done';
   log(p, stage, '✔ approved');
   save(p);
-  runPipeline(id, { renderApproved: stage === 'render' });
+  if (stage === 'render') renderApproved.add(id); // the next run (direct or through a series queue) publishes like a fresh render
+  startPipeline(id);
 }
 
 export async function rerun(id, stage) {
@@ -299,7 +330,7 @@ export async function rerun(id, stage) {
   resetFrom(p, stage);
   log(p, stage, '↻ re-run requested');
   save(p);
-  runPipeline(id);
+  startPipeline(id);
 }
 
 export function setApprovals(id, approvals) {

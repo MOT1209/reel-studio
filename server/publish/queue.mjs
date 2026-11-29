@@ -424,8 +424,10 @@ export function accountsChanged(platform) {
   return n;
 }
 
-export function cancelProjectJobs(projectId) {
-  return Promise.all(J.listJobs({ projectId }).filter((j) => J.ACTIVE.has(j.status)).map((j) => cancelJob(j.id).catch(() => {})));
+/** Cancels a project's jobs: every active one, or only those in the given statuses. */
+export function cancelProjectJobs(projectId, { statuses = null } = {}) {
+  const want = statuses ? new Set(statuses) : J.ACTIVE;
+  return Promise.all(J.listJobs({ projectId }).filter((j) => want.has(j.status)).map((j) => cancelJob(j.id).catch(() => {})));
 }
 
 // ---- publishing modes ----------------------------------------------------------------
