@@ -268,7 +268,7 @@ async function youtubeMock(req, res, url) {
     Object.assign(yt, o);
     return json(res, 200, { ok: true });
   }
-  if (p === '/yt/_reset' && req.method === 'POST') { Object.assign(yt, { failProbes: 0, probe401: 0, failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, denyAll: false, revokeAfterChunks: 0, last: null, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [], revoked: [] }); yt.sessions.clear(); return json(res, 200, { ok: true }); }
+  if (p === '/yt/_reset' && req.method === 'POST') { Object.assign(yt, { failProbes: 0, probe401: 0, probeExpire: 0, probeRetryAfter: 0, refreshDelayMs: 0, refreshFailNext: null, failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, denyAll: false, revokeAfterChunks: 0, last: null, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [], revoked: [] }); yt.sessions.clear(); return json(res, 200, { ok: true }); }
   if (p === '/yt/_stats') return json(res, 200, { ...yt.stats, playlist: yt.playlist, thumbs: yt.thumbs, revoked: yt.revoked || [], open: [...yt.sessions.values()].filter((x) => !x.done).length });
   if (p === '/yt/auth' && req.method === 'GET') { // consent screen → immediate "Allow"
     const q = url.searchParams;
@@ -290,6 +290,14 @@ async function youtubeMock(req, res, url) {
       channel = { ...c.channel, scope: c.scope };
       refresh = channel.id === MOCK_CHANNEL.id ? 'mock-refresh' : `mock-refresh-${channel.id}`;
       yt.refresh.set(refresh, channel);
+    } else if (f.get('grant_type') === 'refresh_token' && (yt.refreshDelayMs || yt.refreshFailNext)) {
+      // test control: a slow refresh (relink while it is in flight), optionally answered with an error
+      const fail = yt.refreshFailNext; yt.refreshFailNext = null;
+      const delay = yt.refreshDelayMs; yt.refreshDelayMs = 0;
+      await new Promise((r) => setTimeout(r, delay));
+      if (fail) return json(res, 400, { error: fail });
+      if (!yt.refresh.has(f.get('refresh_token'))) return json(res, 400, { error: 'invalid_grant' });
+      channel = yt.refresh.get(f.get('refresh_token'));
     } else if (f.get('grant_type') !== 'refresh_token' || !yt.refresh.has(f.get('refresh_token'))) return json(res, 400, { error: 'invalid_grant' });
     else channel = yt.refresh.get(f.get('refresh_token'));
     const at = 'mock-access-' + crypto.randomBytes(6).toString('hex');
@@ -325,7 +333,13 @@ async function youtubeMock(req, res, url) {
     yt.thumbs.push(yt.thumb);
     return json(res, 200, { kind: 'youtube#thumbnailSetResponse', items: [{ default: { url: 'https://i.ytimg.com/mock.jpg' } }] });
   }
+  if (p === '/yt/api/playlistItems' && req.method === 'GET') {
+    if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
+    const items = yt.playlist.filter((x) => x.playlistId === url.searchParams.get('playlistId') && (!url.searchParams.get('videoId') || x.videoId === url.searchParams.get('videoId')));
+    return json(res, 200, { items: items.map((x, i) => ({ id: `pli-${i}`, snippet: { playlistId: x.playlistId, resourceId: { videoId: x.videoId } } })) });
+  }
   if (p === '/yt/api/playlistItems' && req.method === 'POST') {
+    yt.stats.playlistRequests = (yt.stats.playlistRequests || 0) + 1; // counted before any check: a refused request still counts
     if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
     // like YouTube: youtube.upload / youtube.readonly do not allow playlist changes
     if (!/auth\/youtube(\.force-ssl)?(\s|$)/.test(scopeOf())) return json(res, 403, { error: { message: 'Request had insufficient authentication scopes.', errors: [{ reason: 'insufficientPermissions' }] } });
@@ -343,7 +357,8 @@ async function youtubeMock(req, res, url) {
     const cr = String(req.headers['content-range'] || '');
     if (/^bytes \*\/\d+$/.test(cr)) { // status probe
       yt.stats.probes++;
-      if (yt.failProbes > 0) { yt.failProbes--; return json(res, 503, { error: { message: 'mock probe failure', errors: [{ reason: 'backendError' }] } }); }
+      if (yt.probeExpire > 0) { yt.probeExpire--; return json(res, 404, { error: { message: 'no session' } }); }
+      if (yt.failProbes > 0) { yt.failProbes--; if (yt.probeRetryAfter) res.setHeader('Retry-After', String(yt.probeRetryAfter)); return json(res, 503, { error: { message: 'mock probe failure', errors: [{ reason: 'backendError' }] } }); }
       if (yt.probe401 > 0) { yt.probe401--; return json(res, 401, { error: { message: 'unauthorized' } }); }
       if (s.done) return finished();
       if (s.have) res.writeHead(308, { Range: `bytes=0-${s.have - 1}` }); else res.writeHead(308);

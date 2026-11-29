@@ -36,27 +36,49 @@ export const onJobChange = (fn) => { listeners.add(fn); return () => listeners.d
 const validRecord = (j) => j && typeof j === 'object' && validJobId(j.id) && STATUSES.includes(j.status) && typeof j.projectId === 'string' && typeof j.platform === 'string'
   && Array.isArray(j.history) && Array.isArray(j.log);
 
+/** File operations the store relies on (tests replace them to simulate a failing disk). */
+export const _fsx = { rename: (a, b) => fs.renameSync(a, b), copy: (a, b) => fs.copyFileSync(a, b) };
+
+/**
+ * Loads the store. Nothing is ever lost: a store that cannot be read (other than missing) is an error, not an empty
+ * queue; a store that is not ours is moved aside first and only then replaced by an empty queue; a store with broken
+ * records is copied aside whole before the valid records are used (the next write drops the broken ones).
+ */
 function load() {
   if (jobs) return jobs;
   const next = new Map();
-  let raw = null;
-  try { raw = JSON.parse(fs.readFileSync(FILE(), 'utf8')); }
+  let text;
+  try { text = fs.readFileSync(FILE(), 'utf8'); }
   catch (e) {
     if (e.code === 'ENOENT') { jobs = next; return jobs; } // a fresh queue
-    raw = undefined;
+    slog('error', 'publish/jobs.json cannot be read — publishing paused until it can', { err: e.message });
+    throw Object.assign(new Error(`مش قادر أقرا مهام النشر من الجهاز: ${e.message}`), { status: 503, cause: e });
   }
-  // a file that is not ours (bad JSON, wrong root, broken records) is kept aside for recovery, never overwritten
+  let raw;
+  try { raw = JSON.parse(text); } catch { raw = undefined; }
   const ok = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.version === 1 && Array.isArray(raw.jobs);
   if (!ok) {
     const keep = `${FILE()}.corrupt-${Date.now()}`;
-    try { fs.renameSync(FILE(), keep); } catch {}
+    try { _fsx.rename(FILE(), keep); }
+    catch (e) {
+      slog('error', 'publish/jobs.json is not a valid job store and could not be moved aside — publishing paused', { err: e.message });
+      throw Object.assign(new Error(`ملف مهام النشر بايظ ومش قادر أحفظه على جنب: ${e.message}`), { status: 503, cause: e });
+    }
     slog('error', 'publish/jobs.json is not a valid job store — moved aside, starting empty', { keptAs: path.basename(keep) });
     jobs = next;
     return jobs;
   }
   let bad = 0;
   for (const j of raw.jobs) { if (validRecord(j)) next.set(j.id, j); else bad++; }
-  if (bad) slog('warn', `publish/jobs.json: ${bad} unreadable job record(s) skipped`);
+  if (bad) {
+    const keep = `${FILE()}.backup-${Date.now()}`;
+    try { _fsx.copy(FILE(), keep); }
+    catch (e) {
+      slog('error', 'publish/jobs.json has broken records and could not be backed up — publishing paused', { err: e.message });
+      throw Object.assign(new Error(`ملف مهام النشر فيه سجلات بايظة ومش قادر أعمل نسخة منه: ${e.message}`), { status: 503, cause: e });
+    }
+    slog('warn', `publish/jobs.json: ${bad} unreadable job record(s) skipped — the whole file was kept`, { keptAs: path.basename(keep) });
+  }
   jobs = next;
   return jobs;
 }
@@ -182,8 +204,13 @@ export function publicJob(j) {
 }
 
 export function removeJobsOfProject(projectId) {
-  let n = 0;
-  for (const [id, j] of load()) if (j.projectId === projectId && !['uploading'].includes(j.status)) { load().delete(id); n++; }
-  if (n) persist();
-  return n;
+  const removed = [];
+  for (const [id, j] of load()) if (j.projectId === projectId && j.status !== 'uploading') { load().delete(id); removed.push(j); }
+  if (!removed.length) return 0;
+  try { persist(); }
+  catch (e) {
+    for (const j of removed) load().set(j.id, j); // memory stays what is on disk
+    throw Object.assign(new Error(`مش قادر أحفظ حالة النشر على الجهاز: ${e.message}`), { status: 507, cause: e });
+  }
+  return removed.length;
 }
