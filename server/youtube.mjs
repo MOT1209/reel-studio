@@ -34,7 +34,7 @@ const LEGACY_ID = '_legacy'; // a single-channel token from before multi-channel
 function readStore() {
   let raw;
   try { raw = JSON.parse(fs.readFileSync(TOKEN_FILE, 'utf8')); } catch { return { default: null, accounts: {} }; }
-  const accounts = {};
+  const accounts = Object.create(null); // no inherited names: "constructor" or "__proto__" is never a linked channel
   const entries = raw?.v === 2 ? Object.entries(raw.accounts || {}) : raw?.refresh_token ? [[raw.channel?.id || LEGACY_ID, raw]] : [];
   for (const [id, t0] of entries) {
     const t = { ...t0 };
@@ -62,7 +62,7 @@ const channelOf = (id, t) => ({ id: t.channel?.id || id, title: t.channel?.title
 /** The account for a channel id (the default one when none is given). */
 function accountFor(store, channelId) {
   const id = channelId || store.default;
-  return id && store.accounts[id] ? { id, t: store.accounts[id] } : null;
+  return id && Object.hasOwn(store.accounts, id) ? { id, t: store.accounts[id] } : null;
 }
 
 function creds() {
@@ -137,7 +137,7 @@ async function fetchChannel(accessToken) {
 const sameLink = (cur, t) => !!cur && (cur.linkGen || t.linkGen ? cur.linkGen === t.linkGen : cur.refresh_token === t.refresh_token);
 
 /** A valid access token for a channel (the default one if none). force=true skips the cached one (after a 401). */
-async function accessToken({ force = false, channelId = null } = {}) {
+async function accessToken({ force = false, channelId = null, signal } = {}) {
   const store = readStore();
   const acc = accountFor(store, channelId);
   if (!acc) {
@@ -149,28 +149,33 @@ async function accessToken({ force = false, channelId = null } = {}) {
   let res;
   try {
     res = await fetch(URLS().token, {
-      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, refresh_token: t.refresh_token, grant_type: 'refresh_token' }),
     });
-  } catch (e) { throw Object.assign(new Error(`مش قادر أوصل لـ Google لتجديد الصلاحية: ${e.message}`), { code: 'network', retryable: true }); }
+  } catch (e) {
+    if (isAbort(e, signal)) throw e; // a cancelled job stops here, not after the refresh
+    throw Object.assign(new Error(`مش قادر أوصل لـ Google لتجديد الصلاحية: ${e.message}`), { code: 'network', retryable: true });
+  }
   const j = await res.json().catch(() => ({}));
   if (!res.ok) {
     // any refusal belongs to the link this request used: if the channel was relinked meanwhile, use the new link
     const s2 = readStore();
-    if (s2.accounts[acc.id] && !sameLink(s2.accounts[acc.id], t)) return accessToken({ force: false, channelId: acc.id });
+    if (s2.accounts[acc.id] && !sameLink(s2.accounts[acc.id], t)) return accessToken({ force: false, channelId: acc.id, signal });
     // revoked or expired consent: only this channel is unlinked; the queue waits for it to be linked again
     if (j.error === 'invalid_grant') {
       if (!s2.accounts[acc.id]) throw Object.assign(new Error('القناة دي اتفك ربطها — اربطها تاني من الإعدادات ← يوتيوب'), { code: 'auth' });
       delete s2.accounts[acc.id]; writeStore(s2);
       throw Object.assign(new Error(`صلاحية الربط بقناة «${channelOf(acc.id, t).title}» انتهت أو اتسحبت — اربط القناة تاني`), { code: 'auth' });
     }
-    throw Object.assign(new Error(`token refresh failed: ${j.error_description || j.error || res.status}`), { code: res.status >= 500 ? 'server' : 'auth', retryable: res.status >= 500 });
+    // 429 / 5xx: Google is busy, the link is fine — retried later (with its Retry-After), never "relink the channel"
+    if (transientStatus(res.status)) throw Object.assign(new Error(`Google مش متاح مؤقتًا لتجديد الصلاحية (${res.status})`), { code: 'server', retryable: true, retryAfterMs: retryAfter(res) });
+    throw Object.assign(new Error(`token refresh failed: ${j.error_description || j.error || res.status}`), { code: 'auth', retryable: false });
   }
   addSecret(j.access_token);
   const s2 = readStore();
   // a channel relinked while this refresh was in flight keeps its new tokens, and the caller gets the new link's
   // token (this response belongs to the old link)
-  if (!sameLink(s2.accounts[acc.id], t)) return accessToken({ force: false, channelId: acc.id });
+  if (!sameLink(s2.accounts[acc.id], t)) return accessToken({ force: false, channelId: acc.id, signal });
   s2.accounts[acc.id].access_token = j.access_token; s2.accounts[acc.id].expiry = Date.now() + (j.expires_in || 3600) * 1000 - 60e3; writeStore(s2);
   return j.access_token;
 }
@@ -179,19 +184,22 @@ async function accessToken({ force = false, channelId = null } = {}) {
 export async function unlinkYoutube(channelId = null) {
   const store = readStore();
   const ids = channelId ? [channelId] : Object.keys(store.accounts);
-  if (channelId && !store.accounts[channelId]) throw Object.assign(new Error('القناة دي مش مربوطة'), { status: 404 });
+  if (channelId && !Object.hasOwn(store.accounts, channelId)) throw Object.assign(new Error('القناة دي مش مربوطة'), { status: 404 });
   const grants = ids.map((id) => store.accounts[id]?.refresh_token).filter(Boolean);
   for (const id of ids) delete store.accounts[id];
   writeStore(store); // saved before any network wait, so a channel linked meanwhile is not overwritten
   // the same grant can back two entries (re-linked under another id): revoke only when nothing else uses it
-  const still = new Set(Object.values(readStore().accounts).map((t) => t.refresh_token));
-  for (const rt of new Set(grants)) if (!still.has(rt)) await fetch(`${URLS().revoke}?token=${encodeURIComponent(rt)}`, { method: 'POST' }).catch(() => {});
+  // read the store again right before each revoke: a channel linked during an earlier revoke may use the grant now
+  for (const rt of new Set(grants)) {
+    const inUse = Object.values(readStore().accounts).some((t) => t.refresh_token === rt);
+    if (!inUse) await fetch(`${URLS().revoke}?token=${encodeURIComponent(rt)}`, { method: 'POST' }).catch(() => {});
+  }
 }
 
 /** The channel used when a publish does not name one. */
 export function setDefaultChannel(channelId) {
   const store = readStore();
-  if (!store.accounts[channelId]) throw Object.assign(new Error('القناة دي مش مربوطة'), { status: 404 });
+  if (!Object.hasOwn(store.accounts, channelId)) throw Object.assign(new Error('القناة دي مش مربوطة'), { status: 404 });
   store.default = channelId;
   writeStore(store);
   return youtubeStatus();
@@ -297,7 +305,7 @@ const memorySession = () => { let s = null; return { get: () => s, set: (v) => {
 export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'private', signal, onProgress = () => {}, session = memorySession(), log = () => {}, channelId = null } = {}) {
   const st = fs.statSync(file);
   const size = st.size;
-  let token = await accessToken({ channelId });
+  let token = await accessToken({ channelId, signal });
   const authed = (h = {}) => ({ Authorization: `Bearer ${token}`, ...h });
 
   async function startSession() {
@@ -310,7 +318,7 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
       headers: authed({ 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': 'video/mp4', 'X-Upload-Content-Length': String(size) }), body,
     });
     let res = await net(send);
-    if (res.status === 401) { token = await accessToken({ force: true, channelId }); res = await net(send); } // revoked before expiry
+    if (res.status === 401) { token = await accessToken({ force: true, channelId, signal }); res = await net(send); } // revoked before expiry
     if (!res.ok) throw await errorFrom(res, 'YouTube upload init');
     const uri = res.headers.get('location');
     if (!uri) throw ytError('YouTube ما رجّعش رابط جلسة الرفع', { code: 'server', retryable: true });
@@ -332,7 +340,7 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
     if (res.status === 404 || res.status === 410) return { expired: true };
     if (res.status === 401) {
       if (authTry) throw ytError('YouTube رفض الصلاحية (401) — اربط القناة تاني', { code: 'auth', status: 401 });
-      token = await accessToken({ force: true, channelId });
+      token = await accessToken({ force: true, channelId, signal });
       return probe(s, 1);
     }
     throw await errorFrom(res, 'YouTube upload status');
@@ -418,7 +426,7 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
       if (res && res.status === 401) {
         // the cached token was revoked early: refresh once; a second 401 in a row is a real failure
         if (++authRetries > 1) throw ytError('YouTube رفض الصلاحية (401) — اربط القناة تاني', { code: 'auth', status: 401 });
-        token = await accessToken({ force: true, channelId });
+        token = await accessToken({ force: true, channelId, signal });
         continue;
       }
       if (res && (res.status === 404 || res.status === 410)) { // the session expired: a new one, from byte 0
@@ -501,14 +509,14 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
 export async function setThumbnail(videoId, file, { signal, channelId = null } = {}) {
   const body = fs.readFileSync(file);
   if (body.length > 2 * 1024 * 1024) throw new Error('الصورة أكبر من 2 MB (حد يوتيوب)');
-  let token = await accessToken({ channelId });
+  let token = await accessToken({ channelId, signal });
   const send = () => net(() => fetch(`${URLS().upload}/thumbnails/set?videoId=${encodeURIComponent(videoId)}&uploadType=media`, {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': /\.png$/i.test(file) ? 'image/png' : 'image/jpeg', 'Content-Length': String(body.length) },
     body,
   }));
   let res = await send();
-  if (res.status === 401) { token = await accessToken({ force: true, channelId }); res = await send(); }
+  if (res.status === 401) { token = await accessToken({ force: true, channelId, signal }); res = await send(); }
   if (res.ok) return true;
   const j = await res.json().catch(() => ({}));
   const reason = j.error?.errors?.[0]?.reason;

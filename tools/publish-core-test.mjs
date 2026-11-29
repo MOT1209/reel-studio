@@ -602,6 +602,82 @@ await test('round 3: a "published" write that fails twice is still recorded once
   } finally { A.upload = realUpload; if (fix) fix(); }
 });
 
+// ---- round 4 of the review ---------------------------------------------------------------
+await test('round 4: a batch with one invalid target writes nothing; a failed write leaves no part of it', async () => {
+  const p = renderedProject('دفعة');
+  assert.throws(() => Q.createJobs({ projectId: p.id, targets: ['fake-a', 'fake-b'], metadata: { 'fake-b': { title: '' } } }), (e) => e.status === 400);
+  assert.equal(J.listJobs({ projectId: p.id }).length, 0, 'the valid target was not saved either');
+  const fix = breakStore();
+  try { assert.throws(() => Q.createJobs({ projectId: p.id, targets: ['fake-a', 'fake-b'] }), (e) => e.status === 507); }
+  finally { fix(); }
+  assert.equal(J.listJobs({ projectId: p.id }).length, 0);
+  const writes = await writesDuring(() => Q.createJobs({ projectId: p.id, targets: ['fake-a', 'fake-b'], scheduledAt: new Date(Date.now() + 3600e3).toISOString() }));
+  assert.equal(writes, 1, 'both jobs in one write');
+  for (const j of J.listJobs({ projectId: p.id })) await Q.cancelJob(j.id);
+});
+
+await test('round 4: cancelling a recovering job whose video already exists keeps it as published', async () => {
+  const p = renderedProject('إلغاء بعد الرفع');
+  const realUpload = A.upload;
+  A.finished = (s) => (s?.videoId ? { remoteId: s.videoId, url: `https://fake-a.example/v/${s.videoId}` } : null);
+  A.upload = async (jb, ctx) => { ctx.session.set({ uri: 'https://upload.example/x', videoId: 'vDONE' }); throw Object.assign(new Error('stopped after the upload'), { retryable: true, retryAfterMs: 60e3 }); };
+  try {
+    const j = Q.createJobs({ projectId: p.id, targets: ['fake-a'] }).jobs[0];
+    await until('recovering', () => job(j.id).status === 'recovering');
+    const r = await Q.cancelJob(j.id);
+    assert.equal(r.status, 'published');
+    assert.equal(r.remote.id, 'vDONE');
+    assert.equal(job(j.id).session, null);
+  } finally { A.upload = realUpload; delete A.finished; }
+});
+
+await test('round 4: cancelling while the "published" write is pending records the video instead', async () => {
+  const p = renderedProject('إلغاء والنتيجة مستنية');
+  let fix = null;
+  const realUpload = A.upload;
+  A.upload = async (jb, ctx) => { const r = await realUpload(jb, ctx); fix = breakStore(); return r; };
+  try {
+    const j = Q.createJobs({ projectId: p.id, targets: ['fake-a'] }).jobs[0];
+    await until('uploaded', () => fix);
+    await sleep(50);
+    await assert.rejects(Q.cancelJob(j.id), (e) => e.status === 409, 'still cannot save: the cancel is refused, the video is kept');
+    fix(); fix = null;
+    const r = await Q.cancelJob(j.id);
+    assert.equal(r.status, 'published', 'the video is recorded, not cancelled');
+    assert.ok(r.remote?.id);
+  } finally { A.upload = realUpload; if (fix) fix(); }
+});
+
+await test('round 4: retrying a failed job created before any account binds the account now linked', async () => {
+  const p = renderedProject('إعادة قبل الربط');
+  B.linked = false;
+  let j;
+  try { j = Q.createJobs({ projectId: p.id, targets: ['fake-b'], metadata: { 'fake-b': { title: '' } }, mode: 'auto', onInvalid: 'fail' }).jobs[0]; }
+  finally { B.linked = true; }
+  assert.equal(j.status, 'failed');
+  assert.equal(j.accountId, null);
+  Q.updateJob(j.id, { metadata: { title: 'عنوان' } });
+  Q.retryJob(j.id);
+  assert.equal(job(j.id).accountId, 'fake-b-acct');
+  assert.ok(job(j.id).dedupeKey.includes('fake-b-acct'));
+  await until('published', () => job(j.id).status === 'published');
+});
+
+await test('round 4: a ready job given a future time becomes scheduled in the same single write', async () => {
+  const p = renderedProject('جاهز ← متجدول'), q = renderedProject('شاغل الحساب');
+  B.gate = [];
+  const busy = Q.createJobs({ projectId: q.id, targets: ['fake-b'] }).jobs[0]; // holds the account's lane
+  await until('lane busy', () => job(busy.id).status === 'uploading');
+  const j = Q.createJobs({ projectId: p.id, targets: ['fake-b'] }).jobs[0];
+  assert.equal(job(j.id).status, 'ready');
+  const writes = await writesDuring(() => Q.updateJob(j.id, { scheduledAt: new Date(Date.now() + 3600e3).toISOString() }));
+  assert.equal(writes, 1);
+  assert.equal(job(j.id).status, 'scheduled');
+  const g = B.gate; B.gate = null; g.forEach((r) => r());
+  await until('busy published', () => job(busy.id).status === 'published');
+  await Q.cancelJob(j.id);
+});
+
 await Q.shutdown();
 fs.rmSync(TMP, { recursive: true, force: true });
 console.log(`\n${n} publish-core tests passed${failed ? `, ${failed} FAILED` : ''}`);

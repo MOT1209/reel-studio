@@ -43,7 +43,7 @@ function mustWrite(job, write) {
 const defer = (id) => deferred.set(id, Date.now() + Math.max(1000, backoffBase() * 4));
 
 /** Records a finished upload ("published" and dropping the session are one write). false = the write failed. */
-function recordPublished(job, r, acct) {
+function recordPublished(job, r, acct, { cancelled = false } = {}) {
   try {
     // a stop in between can never lose both the session (which knows the video id) and the result,
     // so a resumed job never uploads the video twice
@@ -55,7 +55,7 @@ function recordPublished(job, r, acct) {
   }
   pendingWrites.delete(job.id); deferred.delete(job.id);
   jlog(job, `✔ اتنشر: ${r.url}${r.privacy ? ` (${r.privacy})` : ''}`);
-  try { deps.onPublished(job); } catch (e) { slog('warn', 'after-publish hook failed', { job: job.id, err: e.message }); }
+  try { deps.onPublished(job, { cancelled }); } catch (e) { slog('warn', 'after-publish hook failed', { job: job.id, err: e.message }); }
   for (const w of r.warnings || []) jlog(job, `⚠ ${w}`);
   deps.notify(job.projectId, 'project.published', { platform: job.platform, job: job.id, videoId: r.remoteId, url: r.url, privacy: r.privacy || null, account: acct?.name || job.accountName || null });
   return true;
@@ -209,10 +209,12 @@ async function runJob(job, ctl) {
     });
     // "published" and dropping the upload session are one write: a stop in between can never lose both the session
     // (which knows the video id) and the result, so a resumed job never uploads the video twice
-    if (!recordPublished(job, r, acct)) {
+    // a user cancel after the video exists: the job keeps the video, and nothing more is sent for it
+    const cancelled = ctl.signal.aborted && ctl.signal.reason === 'cancel';
+    if (!recordPublished(job, r, acct, { cancelled })) {
       // the video exists but the result could not be saved: keep it in memory and try again later; the job never
       // becomes failed (that would allow a fresh upload), and after a restart its session still holds the video id
-      pendingWrites.set(job.id, (j) => recordPublished(j, r, acct));
+      pendingWrites.set(job.id, (j) => recordPublished(j, r, acct, { cancelled }));
       defer(job.id);
       jlog(job, '⚠ الفيديو اترفع بس مش قادر أحفظ النتيجة على الجهاز — هحاول تاني');
     }
@@ -292,6 +294,9 @@ export function createJobs({ projectId, targets, metadata = {}, scheduledAt = nu
   if (!MODES.includes(mode)) throw err(400, 'mode must be manual, review or auto');
   const out = { jobs: [], refused: [] };
   const seen = new Set();
+  // first every target is checked (nothing is written), then all the jobs are saved in one write: a request that is
+  // refused, or a write that fails, never leaves part of the batch in the queue
+  const drafts = [];
   for (const t of list) {
     const adapter = getAdapter(t.platform);
     const caps = capabilitiesOf(t.platform);
@@ -316,16 +321,21 @@ export function createJobs({ projectId, targets, metadata = {}, scheduledAt = nu
       error = { code: 'invalid_metadata', message: v.errors.join(' · '), retryable: false };
       if (onInvalid === 'fail') status = 'failed';
     }
-    const job = J.insertJob({
-      projectId, platform: t.platform, accountId, accountName: known?.name || null, mode, title: meta.title || '',
-      video: { file: media.file, size: media.size, renderStamp: media.renderStamp, duration: media.duration, width: media.width, height: media.height },
-      metadata: meta, scheduledAt: when, status, dedupeKey: key, duplicateOf: dup?.id || null, warnings: v.warnings,
+    drafts.push({
+      caps, warnings: v.warnings, fields: {
+        projectId, platform: t.platform, accountId, accountName: known?.name || null, mode, title: meta.title || '',
+        video: { file: media.file, size: media.size, renderStamp: media.renderStamp, duration: media.duration, width: media.width, height: media.height },
+        metadata: meta, scheduledAt: when, status, error, dedupeKey: key, duplicateOf: dup?.id || null, warnings: v.warnings,
+      },
     });
-    if (error) J.patchJob(job, { error });
-    jlog(job, status === 'awaiting_account' ? `⏸ مستني ربط حساب ${caps.name}` : status === 'awaiting_review' ? '⏸ مستني موافقتك قبل النشر' : status === 'scheduled' ? `🕒 متجدول ${when}` : status === 'failed' ? `✖ ${error.message}` : '• في الطابور');
-    for (const w of v.warnings) jlog(job, `⚠ ${w}`);
-    out.jobs.push(job);
   }
+  const made = J.insertJobs(drafts.map((d) => d.fields));
+  made.forEach((job, i) => {
+    const { caps, warnings } = drafts[i], status = job.status;
+    jlog(job, status === 'awaiting_account' ? `⏸ مستني ربط حساب ${caps.name}` : status === 'awaiting_review' ? '⏸ مستني موافقتك قبل النشر' : status === 'scheduled' ? `🕒 متجدول ${when}` : status === 'failed' ? `✖ ${job.error.message}` : '• في الطابور');
+    for (const w of warnings) jlog(job, `⚠ ${w}`);
+    out.jobs.push(job);
+  });
   schedule(0);
   return out;
 }
@@ -355,16 +365,35 @@ export async function cancelJob(id) {
   if (J.TERMINAL.has(j.status)) throw err(409, 'المهمة خلصت بالفعل');
   const r = running.get(id);
   if (r) { r.ctl.abort('cancel'); return r.promise.then(() => J.publicJob(j)); }
-  if (j.session) J.setSession(j, null);
-  J.setStatus(j, 'cancelled', { note: 'cancelled by user' });
+  // the video was uploaded and only saving the result is pending: record it now; a cancel must not drop it
+  const pending = pendingWrites.get(id);
+  if (pending) {
+    if (!pending(j)) throw err(409, 'الفيديو اترفع بالفعل والنتيجة لسه بتتحفظ على الجهاز — جرّب تاني بعد شوية');
+    pendingWrites.delete(id);
+    return J.publicJob(j);
+  }
+  // a video that already exists (its id is in the saved session, e.g. a stop during the steps after the upload) is
+  // kept as published: only the remaining steps are skipped
+  const saved = j.session ? J.sessionOf(j) : null;
+  const done = saved && getAdapter(j.platform)?.finished?.(saved);
+  if (done) {
+    const acct = linkedAccount(j.platform, j.accountId);
+    if (!recordPublished(j, { ...done, warnings: ['النشر اتلغى بعد ما الفيديو اترفع — الخطوات اللي بعد الرفع (قائمة التشغيل/الصورة المصغّرة) ما اتعملتش'] }, acct, { cancelled: true })) {
+      throw err(507, 'مش قادر أحفظ حالة النشر على الجهاز');
+    }
+    return J.publicJob(j);
+  }
+  J.setStatus(j, 'cancelled', { session: null, note: 'cancelled by user' });
   jlog(j, '■ النشر اتلغى');
-  return Promise.resolve(J.publicJob(j));
+  return J.publicJob(j);
 }
 
 export function retryJob(id) {
   const j = need(id);
   if (!['failed', 'recovering', 'awaiting_account'].includes(j.status)) throw err(409, 'ينفع تعيد المحاولة على مهمة فشلت بس');
   if (running.has(id)) throw err(409, 'المهمة شغالة بالفعل');
+  // the video may already exist (its last chunk was sent and could not be confirmed): only an explicit copy may upload it again
+  if (j.error?.code === 'unconfirmed') throw err(409, 'مش متأكدين إن الفيديو ده ما اتنشرش — بص على القناة، ولو مش موجود استخدم «انشر نسخة تانية»');
   // another job may have published (or be publishing) the same video on the same account since this one failed;
   // only a copy the user asked for explicitly ("publish another copy") may go anyway
   const dup = j.duplicateOf ? null : J.findDuplicate(j.dedupeKey, { except: j.id });
@@ -392,6 +421,9 @@ export function updateJob(id, { metadata, scheduledAt } = {}) {
   // a saved resumable session carries the metadata it was opened with: an edit must start a new upload to take effect
   // a saved session carries the metadata it was opened with: an edit drops it in the same write, so the edit and
   // a fresh upload always go together (a failed write keeps both the old metadata and the old session)
+  const saved = patch.metadata && j.session ? J.sessionOf(j) : null;
+  // a session whose video exists, or may exist (last chunk sent), cannot take new metadata: that would upload it again
+  if (saved && (saved.videoId || saved.finalizing)) throw err(409, 'الفيديو ده اترفع (أو ممكن يكون اترفع) — التعديل مش هيوصله. لو عايز نسخة بالبيانات الجديدة استخدم «انشر نسخة تانية»');
   const dropSession = !!(patch.metadata && j.session);
   const edit = { ...patch, ...(dropSession ? { session: null } : {}), warnings: v.warnings, error: j.error?.code === 'invalid_metadata' ? null : j.error };
   // a queued job's edit and its new queue status (a new time can move it between ready and scheduled) are one write
@@ -470,6 +502,16 @@ export function accountsChanged(platform) {
   }
   schedule(0);
   return n;
+}
+
+/** accountsChanged that never throws: a failed write is retried in the background (the account is linked already). */
+export function wakeAccounts(platform) {
+  try { return accountsChanged(platform); }
+  catch (e) {
+    slog('error', 'waiting publishing jobs could not be updated — trying again', { platform, err: e.message });
+    const t = setTimeout(() => wakeAccounts(platform), 10e3); t.unref?.();
+    return 0;
+  }
 }
 
 /** Cancels a project's jobs: every active one, or only those in the given statuses. */

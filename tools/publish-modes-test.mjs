@@ -168,6 +168,12 @@ await test('mode setting: validated; the project exposes mode and targets', asyn
   assert.equal(jobsOf(p)[0].status, 'awaiting_review');
 });
 
+await test('round 4: a mode change with invalid targets is refused as a whole (nothing saved)', async () => {
+  const p = project('خيارات مرفوضة', { publishMode: 'manual' });
+  assert.throws(() => P.setPublishing(p.id, { mode: 'auto', targets: ['../x'] }), (e) => e.status === 400);
+  assert.equal(P.publicProject(P.getProject(p.id)).publishing.mode, 'manual', 'the mode was not saved either');
+});
+
 await Q.shutdown();
 fs.rmSync(TMP, { recursive: true, force: true });
 console.log(`\n${n} publishing-mode tests passed${failed ? `, ${failed} FAILED` : ''}`);

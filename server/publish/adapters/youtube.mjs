@@ -45,9 +45,17 @@ export default {
   async upload(job, ctx) {
     const m = job.metadata;
     // an explicit thumbnail for this job, else the design chosen for the project when the upload starts
-    const pick = m.thumbnail || ctx.thumbnail || '';
+    const chosen = typeof ctx.thumbnail === 'string' ? { file: ctx.thumbnail } : ctx.thumbnail || null; // { file, gen }
+    const pick = m.thumbnail || chosen?.file || '';
     const thumbnailFile = pick && THUMB_RE.test(pick) ? path.join(path.dirname(ctx.file), path.basename(pick)) : null;
     const r = await uploadVideo(ctx.file, { ...m, thumbnailFile }, { privacy: m.privacy, signal: ctx.signal, onProgress: ctx.onProgress, session: ctx.session, log: ctx.log, channelId: job.accountId });
-    return { remoteId: r.videoId, url: r.url, privacy: r.privacy, warnings: r.warnings, thumbnail: r.thumbnail || null };
+    // the design's generation goes with the result, so a later regeneration is recognised even with the same file name
+    const thumbnail = r.thumbnail ? { ...r.thumbnail, ...(!m.thumbnail && chosen?.gen ? { gen: chosen.gen } : {}) } : null;
+    return { remoteId: r.videoId, url: r.url, privacy: r.privacy, warnings: r.warnings, thumbnail };
+  },
+  /** A saved upload session that already holds the video: the result to record instead of uploading again. */
+  finished(session) {
+    if (!session?.videoId) return null;
+    return { remoteId: session.videoId, url: `https://youtu.be/${session.videoId}`, privacy: session.privacy || null };
   },
 };

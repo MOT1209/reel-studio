@@ -269,7 +269,7 @@ async function youtubeMock(req, res, url) {
     Object.assign(yt, o);
     return json(res, 200, { ok: true });
   }
-  if (p === '/yt/_reset' && req.method === 'POST') { Object.assign(yt, { thumbDelayMs: 0, failProbes: 0, probe401: 0, probeExpire: 0, probeRetryAfter: 0, refreshDelayMs: 0, refreshFailNext: null, refreshHold: false, playlistLookupFail: 0, failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, denyAll: false, revokeAfterChunks: 0, last: null, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [], revoked: [] }); yt.sessions.clear(); return json(res, 200, { ok: true }); }
+  if (p === '/yt/_reset' && req.method === 'POST') { Object.assign(yt, { thumbDelayMs: 0, failProbes: 0, probe401: 0, probeExpire: 0, probeRetryAfter: 0, refreshDelayMs: 0, refreshFailNext: null, refreshHold: false, playlistLookupFail: 0, refreshFailStatus: 0, refreshRetryAfter: 0, revokeDelayMs: 0, failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, denyAll: false, revokeAfterChunks: 0, last: null, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [], revoked: [] }); yt.sessions.clear(); return json(res, 200, { ok: true }); }
   if (p === '/yt/_stats') return json(res, 200, { ...yt.stats, playlist: yt.playlist, thumbs: yt.thumbs, revoked: yt.revoked || [], open: [...yt.sessions.values()].filter((x) => !x.done).length });
   if (p === '/yt/auth' && req.method === 'GET') { // consent screen → immediate "Allow"
     const q = url.searchParams;
@@ -298,7 +298,11 @@ async function youtubeMock(req, res, url) {
       const delay = yt.refreshDelayMs; yt.refreshDelayMs = 0;
       if (yt.refreshHold) { yt.refreshHold = false; yt.stats.refreshHeld = (yt.stats.refreshHeld || 0) + 1; await new Promise((r) => { yt.heldRefresh = r; }); }
       else await new Promise((r) => setTimeout(r, delay));
-      if (fail) return json(res, 400, { error: fail });
+      if (fail) {
+        const st = yt.refreshFailStatus || 400; yt.refreshFailStatus = 0; // e.g. 429 with refreshRetryAfter (seconds)
+        if (yt.refreshRetryAfter) { res.setHeader('Retry-After', String(yt.refreshRetryAfter)); yt.refreshRetryAfter = 0; }
+        return json(res, st, { error: fail });
+      }
       if (!yt.refresh.has(f.get('refresh_token'))) return json(res, 400, { error: 'invalid_grant' });
       channel = yt.refresh.get(f.get('refresh_token'));
     } else if (f.get('grant_type') !== 'refresh_token' || !yt.refresh.has(f.get('refresh_token'))) return json(res, 400, { error: 'invalid_grant' });
@@ -306,6 +310,11 @@ async function youtubeMock(req, res, url) {
     const at = 'mock-access-' + crypto.randomBytes(6).toString('hex');
     yt.tokens.set(at, channel);
     return json(res, 200, { access_token: at, expires_in: 3599, token_type: 'Bearer', scope: channel.scope || BASE_SCOPE, ...(refresh ? { refresh_token: refresh } : {}) });
+  }
+  if (p === '/yt/revoke') {
+    const t0 = url.searchParams.get('token');
+    yt.stats.revokeRequests = (yt.stats.revokeRequests || 0) + 1; yt.stats.revoking = t0; // which grant is being revoked
+    if (yt.revokeDelayMs) await new Promise((r) => setTimeout(r, yt.revokeDelayMs));
   }
   if (p === '/yt/revoke') { const t = url.searchParams.get('token'); if (t && t !== 'mock-refresh') yt.refresh.delete(t); yt.revoked = [...(yt.revoked || []), t]; return json(res, 200, {}); }
   if (p === '/yt/api/channels') {

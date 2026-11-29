@@ -65,6 +65,14 @@ Job statuses: `awaiting_account · awaiting_review · ready · scheduled · uplo
   code `unconfirmed` instead of starting over: the user checks the channel and, if the video is not there, uses
   "publish another copy". Status writes that fail after an upload started (disk full) are kept in memory and retried;
   the job is not dispatched again until they are saved.
+- Cancelling never drops a video that exists: a job whose session already holds the video id (or whose
+  "published" write is still pending) is recorded as `published`, and only the remaining steps are skipped.
+  A job that ended `unconfirmed` cannot be edited or retried into a new upload; "publish another copy" is the way.
+- A publish request that names no channel uses the project's saved channels. A saved channel that is not linked
+  waits for it (`awaiting_account`) and never falls back to the default channel.
+- Every job of one request is saved in one write: a refused target or a failed write leaves none of them.
+- Thumbnails carry the generation of the design. A design regenerated or chosen during the upload reaches the
+  video afterwards (unless the user cancelled it).
 - Upload session data (YouTube session URI) is sealed with the vault inside the job and stripped from every API
   response and log line.
 

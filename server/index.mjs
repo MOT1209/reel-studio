@@ -330,8 +330,9 @@ async function route(req, res) {
       }
       if (b === 'options' && m === 'PUT') {
         const body = await readJson(req);
-        if (typeof body.publish === 'boolean' && body.publishMode === undefined) P.setPublishOption(id, body.publish);
-        if (body.publishMode !== undefined || body.publishTargets !== undefined) P.setPublishing(id, { mode: body.publishMode, targets: body.publishTargets });
+        // one validated update: an explicit publishMode wins over the old publish switch, and a refused target saves nothing
+        const mode = body.publishMode !== undefined ? body.publishMode : typeof body.publish === 'boolean' ? (body.publish ? 'auto' : 'manual') : undefined;
+        if (mode !== undefined || body.publishTargets !== undefined) P.setPublishing(id, { mode, targets: body.publishTargets });
         return json(res, 200, P.publicProject(p));
       }
       // thumbnails: what thumb.html draws, (re)generate with an optional text, pick one
@@ -375,8 +376,10 @@ async function route(req, res) {
     if (parts[2] === 'start') { res.writeHead(302, { Location: startAuth(redirectUri), 'Cache-Control': 'no-store' }); return res.end(); }
     if (parts[2] === 'callback') {
       let ok = true, msg;
-      try { const ch = await finishAuth(Object.fromEntries(url.searchParams)); msg = `اتربطت قناة «${ch.title}» ✔`; Q.accountsChanged('youtube'); }
+      try { const ch = await finishAuth(Object.fromEntries(url.searchParams)); msg = `اتربطت قناة «${ch.title}» ✔`; }
       catch (e) { ok = false; msg = e.message; }
+      // the channel is linked either way; waking the jobs that wait for it is retried in the background if a write fails
+      if (ok) Q.wakeAccounts('youtube');
       const safe = String(msg).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       res.writeHead(ok ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(`<!DOCTYPE html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>YouTube</title>

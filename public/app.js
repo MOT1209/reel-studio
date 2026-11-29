@@ -715,8 +715,12 @@ function publishPanel(p) {
   const mode = p.publishing?.mode || (p.options?.publish ? 'auto' : 'manual');
   const active = jobs.filter((j) => ACTIVE_JOB.has(j.status));
   const lastCreated = jobs.length ? jobs[jobs.length - 1].createdAt : null;
-  // the cards: every job still in progress, else the jobs of the last publish (one per channel)
-  const cards = active.length ? active : jobs.filter((j) => j.createdAt.slice(0, 16) === (lastCreated || '').slice(0, 16));
+  // the cards: every job still in progress, else the jobs of the last publish (one per channel); plus every failed job
+  // that nothing newer replaced on the same account, so its retry button is always reachable
+  const lane = (j) => `${j.platform}|${j.accountId || ''}`;
+  const replaced = (j) => jobs.some((k) => k !== j && lane(k) === lane(j) && k.createdAt > j.createdAt && (k.status === 'published' || ACTIVE_JOB.has(k.status)));
+  const base = active.length ? active : jobs.filter((j) => j.createdAt.slice(0, 16) === (lastCreated || '').slice(0, 16));
+  const cards = [...base, ...jobs.filter((j) => j.status === 'failed' && !base.includes(j) && !replaced(j))];
   let h = '<div class="publish" id="publishPanel"><h4>النشر</h4>';
   h += `<label class="row2">طريقة النشر <select id="pubMode" aria-label="طريقة النشر">
     <option value="manual" ${mode === 'manual' ? 'selected' : ''}>يدوي — بتنشر بنفسك</option>
@@ -785,8 +789,12 @@ function bindPublishPanel(p) {
     const chans = y.channels || [];
     if (!chans.length) { box.innerHTML = 'مفيش قناة مربوطة — <button type="button" class="small" id="pubLinkCh">اربط قناة</button> (لو نشرت دلوقتي المهمة هتستنى لحد ما تربط)'; $('#pubLinkCh')?.addEventListener('click', () => openSettings('youtube').catch((e) => toast(e.message, 'bad'))); return; }
     const sel = projectChannels(p, chans);
+    // a channel saved on the project but not linked now: shown (and kept), so publishing waits for it instead of
+    // going to another channel
+    const unlinked = (p.publishing?.targets || []).filter((x) => x.platform === 'youtube' && x.accountId && !chans.some((c) => c.id === x.accountId)).map((x) => x.accountId);
     box.className = 'chlist';
-    box.innerHTML = chans.map((c) => `<label class="row"><input type="checkbox" value="${esc(c.id)}" ${sel.has(c.id) ? 'checked' : ''}> ${esc(c.title)}${c.default ? ' <span class="hint">(الافتراضية)</span>' : ''}</label>`).join('');
+    box.innerHTML = chans.map((c) => `<label class="row"><input type="checkbox" value="${esc(c.id)}" ${sel.has(c.id) ? 'checked' : ''}> ${esc(c.title)}${c.default ? ' <span class="hint">(الافتراضية)</span>' : ''}</label>`).join('')
+      + unlinked.map((id) => `<label class="row hint"><input type="checkbox" value="${esc(id)}" checked disabled data-unlinked="1"> <span dir="ltr">${esc(id)}</span> — مش مربوطة دلوقتي (النشر هيستنى لحد ما تربطها)</label>`).join('');
     box.querySelectorAll('input').forEach((cb) => cb.addEventListener('change', () => {
       const ids = [...box.querySelectorAll('input:checked')].map((x) => x.value);
       if (!ids.length) { cb.checked = true; toast('لازم قناة واحدة على الأقل', 'bad'); return; }
@@ -800,6 +808,7 @@ function bindPublishPanel(p) {
   if (!btn) return;
   // the panel is rebuilt on every project update (a channel ticked, a job moving on): keep what the user picked
   const draft = pubDraft[p.id] || (pubDraft[p.id] = {});
+  if (draft.busy) btn.disabled = true; // a request still pending: the rebuilt button stays disabled too
   for (const id of ['pubPrivacy', 'pubKids', 'pubWhen']) {
     const el = $('#' + id);
     if (draft[id] != null) el.value = draft[id];
@@ -815,12 +824,14 @@ function bindPublishPanel(p) {
     if (!kidsV) { toast('اختار جمهور الفيديو: موجّه للأطفال ولا لأ', 'bad'); $('#pubKids').focus(); return; }
     const channels = [...panel.querySelectorAll('#pubChannels input:checked')].map((x) => x.value);
     if (priv === 'public' && !confirm(`هيتنشر Public على ${channels.length > 1 ? `${channels.length} قنوات` : 'قناتك'}. متأكد؟`)) return;
-    if (btn.dataset.busy) return; // one request at a time: a double click must not queue two copies
-    btn.dataset.busy = '1'; btn.disabled = true;
+    if (draft.busy) return; // one request at a time (kept outside the button, which a rebuild replaces)
+    draft.busy = true; btn.disabled = true;
     act(() => api('/api/projects/' + p.id + '/publish', { method: 'POST', body: JSON.stringify({ privacy: priv, channels, metadata: { youtube: { madeForKids: kidsV } }, scheduledAt: when($('#pubWhen')), allowDuplicate: btn.dataset.again === '1' }) }))
       .then((r) => {
         if (r !== undefined) delete draft.pubWhen; // the time is kept when the request failed (a retry must not publish now)
-        delete btn.dataset.busy; btn.disabled = false;
+        delete draft.busy;
+        const cur = $('#btnPublish'); // the button on screen now (the panel may have been rebuilt meanwhile)
+        if (cur && current?.id === p.id) cur.disabled = false;
       });
   });
 }

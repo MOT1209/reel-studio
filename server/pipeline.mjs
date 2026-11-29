@@ -546,12 +546,16 @@ Q.configure({
   onProjectChange: (id) => { const p = cache.get(id); if (p) bus(id).emit('event', { type: 'state', data: publicProject(p) }); },
   // an upload waits for a running thumbnail regeneration, then takes the design chosen at that moment
   beforeUpload: async (job) => { await thumbing.get(job.projectId)?.catch(() => {}); },
-  thumbnailFor: (projectId) => { const opt = chosenThumbnail(getProject(projectId)); return opt ? opt.file : null; },
-  // a design chosen while the video was uploading reaches it now (unless the job set its own thumbnail)
-  onPublished: (job) => {
-    if (job.platform !== 'youtube' || job.metadata?.thumbnail) return;
-    const p = getProject(job.projectId), opt = chosenThumbnail(p);
-    if (p && opt && job.thumbnail?.file !== opt.file) queueThumbnail(p, [job]).catch(() => {});
+  thumbnailFor: (projectId) => { const opt = chosenThumbnail(getProject(projectId)); return opt ? { file: opt.file, gen: opt.gen || null } : null; },
+  // a design chosen (or regenerated) while the video was uploading reaches it now, unless the job set its own
+  // thumbnail or the user cancelled it (a cancel sends nothing more). The generation of the design is compared, not
+  // the file name (every run writes thumb-1..3.jpg); a regeneration still running is waited for, then re-checked.
+  onPublished: (job, { cancelled = false } = {}) => {
+    if (cancelled || job.platform !== 'youtube' || job.metadata?.thumbnail) return;
+    const p = getProject(job.projectId);
+    if (!p) return;
+    const opt = chosenThumbnail(p);
+    if (thumbing.has(p.id) || (opt && !sameDesign(job.thumbnail, opt))) queueThumbnail(p, [job], { onlyIfStale: true }).catch(() => {});
   },
 });
 export const startPublishing = () => Q.init();
@@ -560,9 +564,11 @@ export const startPublishing = () => Q.init();
 export function publishProject(id, { privacy, platforms, channels, metadata, scheduledAt, allowDuplicate = false } = {}) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
-  // channels: YouTube channel ids to publish to (one job each); none = the default channel
+  // channels: YouTube channel ids to publish to (one job each); none = the project's saved YouTube targets, so a saved
+  // channel that is not linked waits for it ("awaiting account") instead of going to another channel
   const chans = Array.isArray(channels) ? channels.filter((c) => typeof c === 'string' && /^[\w-]{1,64}$/.test(c)).slice(0, 10) : [];
-  const targets = Array.isArray(platforms) && platforms.length ? platforms : chans.length ? chans.map((c) => `youtube:${c}`) : ['youtube'];
+  const saved = Q.projectPublishing(p).targets.filter((t) => t.platform === 'youtube').map((t) => (t.accountId ? `youtube:${t.accountId}` : 'youtube'));
+  const targets = Array.isArray(platforms) && platforms.length ? platforms : chans.length ? chans.map((c) => `youtube:${c}`) : saved.length ? saved : ['youtube'];
   const meta = { ...(metadata && typeof metadata === 'object' ? metadata : {}) };
   if (privacy) meta.youtube = { ...(meta.youtube || {}), privacy };
   const r = Q.createJobs({ projectId: id, targets, metadata: meta, scheduledAt, mode: 'manual', allowDuplicate: !!allowDuplicate, onInvalid: 'reject' });
@@ -633,7 +639,8 @@ export function generateThumbnails(id, { text } = {}) {
       await cutStills(video, projectDir(id), { duration: p.render.duration, width: p.render.width, height: p.render.height });
       p.thumbnails.renderAt = renderAt; // thumbData() versions the still URLs with it
       const stamp = Date.now();
-      const options = await drawThumbnails(projectDir(id), (variant, i) => `http://127.0.0.1:${serverPort}/thumb.html?project=${encodeURIComponent(id)}&variant=${variant}&frame=${i + 1}&t=${stamp}`);
+      const options = (await drawThumbnails(projectDir(id), (variant, i) => `http://127.0.0.1:${serverPort}/thumb.html?project=${encodeURIComponent(id)}&variant=${variant}&frame=${i + 1}&t=${stamp}`))
+        .map((o) => ({ ...o, gen: String(stamp) })); // same file names every run: the generation tells two runs apart
       const chosen = Number.isInteger(prev.chosen) && prev.chosen < options.length ? prev.chosen : 0;
       Object.assign(p.thumbnails, { status: 'done', options, chosen, renderAt, at: new Date().toISOString() });
       log(p, 'render', `🖼 ${options.length} صور مصغّرة جاهزة (${options.map((o) => o.variant).join(' · ')})`);
@@ -656,6 +663,8 @@ function plog(p, line) {
   const entry = `[${new Date().toISOString().slice(11, 19)}] ${redact(line)}`;
   p.publish.log.push(entry); if (p.publish.log.length > 100) p.publish.log.splice(0, p.publish.log.length - 100);
 }
+/** An uploaded thumbnail result is this design: same file and, when both know it, the same generation. */
+const sameDesign = (up, opt) => !!up && !up.error && up.file === opt.file && (!up.gen || !opt.gen || up.gen === opt.gen);
 /** The chosen design's file name, or null (no finished designs). */
 export function chosenThumbnail(p) {
   const t = p?.thumbnails, opt = t?.status === 'done' ? t.options?.[t.chosen ?? 0] : null;
@@ -678,7 +687,8 @@ export async function chooseThumbnail(id, n) {
   // jobs still uploading pick the new choice up when they are published (onPublished above)
   const published = Q.J.listJobs({ projectId: id, platform: 'youtube', status: 'published' }).filter((j) => j.remote?.id && !j.metadata?.thumbnail);
   // a video published before the queue existed lives only in p.publish (default channel)
-  const legacy = !Q.J.listJobs({ projectId: id }).length && p.publish?.videoId ? [{ legacy: true, remote: { id: p.publish.videoId }, accountId: null }] : [];
+  // (also next to newer jobs, unless one of them is that same video)
+  const legacy = p.publish?.videoId && !Q.J.listJobs({ projectId: id }).some((j) => j.remote?.id === p.publish.videoId) ? [{ legacy: true, remote: { id: p.publish.videoId }, accountId: null }] : [];
   if (published.length || legacy.length) {
     const errors = await queueThumbnail(p, [...published, ...legacy]);
     if (errors.length) throw httpError(409, errors.join(' · '));
@@ -698,10 +708,13 @@ function queueThumbnail(p, jobs, opts) {
   return upload;
 }
 /** Sets the chosen design on each published video (each on its own channel); the result is kept on each job. */
-async function applyThumbnail(p, jobs, { signal } = {}) {
+async function applyThumbnail(p, jobs, { signal, onlyIfStale = false } = {}) {
   const t = p.thumbnails, opt = chosenThumbnail(p);
   const errors = [];
-  for (const j of jobs) {
+  for (const j0 of jobs) {
+    const j = j0.legacy ? j0 : Q.J.getJob(j0.id) || j0;
+    // a check queued after the upload: done already if the video got this very design meanwhile
+    if (onlyIfStale && (!opt || sameDesign(j.thumbnail, opt))) continue;
     let result;
     if (!opt) {
       // no finished designs (a regeneration failed): say so instead of reporting a choice that never reached YouTube
@@ -709,7 +722,7 @@ async function applyThumbnail(p, jobs, { signal } = {}) {
     } else {
       try {
         await setThumbnail(j.remote.id, path.join(projectDir(p.id), opt.file), { signal, channelId: j.accountId });
-        result = { file: opt.file, at: new Date().toISOString() };
+        result = { file: opt.file, ...(opt.gen ? { gen: opt.gen } : {}), at: new Date().toISOString() };
       } catch (e) { result = { error: e.message }; }
     }
     const line = result.error ? `⚠ الصورة المصغّرة ما اترفعتش: ${result.error}` : `🖼 الصورة المصغّرة اترفعت (${opt.variant})`;

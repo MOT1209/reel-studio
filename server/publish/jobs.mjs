@@ -15,13 +15,13 @@ export const TERMINAL = new Set(['published', 'failed', 'cancelled']);
 export const EDITABLE = new Set(['awaiting_account', 'awaiting_review', 'ready', 'scheduled', 'failed']);
 
 const NEXT = {
-  awaiting_account: ['ready', 'scheduled', 'awaiting_review', 'cancelled', 'failed'],
+  awaiting_account: ['ready', 'scheduled', 'awaiting_review', 'cancelled', 'failed', 'published'],
   awaiting_review: ['ready', 'scheduled', 'awaiting_account', 'cancelled', 'failed'],
   ready: ['uploading', 'scheduled', 'awaiting_account', 'cancelled', 'failed'],
   scheduled: ['ready', 'uploading', 'awaiting_account', 'cancelled', 'failed'],
   uploading: ['published', 'recovering', 'failed', 'cancelled', 'awaiting_account'],
-  recovering: ['uploading', 'ready', 'awaiting_account', 'cancelled', 'failed'],
-  failed: ['ready', 'scheduled', 'awaiting_account', 'cancelled'], // retry
+  recovering: ['uploading', 'ready', 'awaiting_account', 'cancelled', 'failed', 'published'],
+  failed: ['ready', 'scheduled', 'awaiting_account', 'cancelled', 'published'], // retry; published = a video found in its session
   published: [],
   cancelled: [],
 };
@@ -126,9 +126,8 @@ export function findDuplicate(key, { except = null } = {}) {
   return allJobs().find((j) => j.id !== except && j.dedupeKey === key && (ACTIVE.has(j.status) || j.status === 'published')) || null;
 }
 
-export function insertJob(fields) {
-  const now = new Date().toISOString();
-  const job = {
+function newJob(fields, now) {
+  return {
     id: 'pj_' + crypto.randomBytes(8).toString('hex'),
     projectId: fields.projectId, platform: fields.platform, accountId: fields.accountId || null, accountName: fields.accountName || null,
     mode: fields.mode || 'manual', title: fields.title || '',
@@ -136,16 +135,26 @@ export function insertJob(fields) {
     metadata: fields.metadata || {},
     scheduledAt: fields.scheduledAt || null,
     status: fields.status || 'ready', progress: 0, attempts: 0, maxAttempts: fields.maxAttempts || 5, nextAttemptAt: null,
-    error: null, warnings: fields.warnings || [], remote: null,
+    error: fields.error || null, warnings: fields.warnings || [], remote: null,
     dedupeKey: fields.dedupeKey, duplicateOf: fields.duplicateOf || null,
     session: null, log: [], history: [{ at: now, status: fields.status || 'ready', note: 'created' }],
     createdAt: now, updatedAt: now,
   };
-  load().set(job.id, job);
-  try { persist(); } catch (e) { load().delete(job.id); throw Object.assign(new Error(`مش قادر أحفظ مهمة النشر على الجهاز: ${e.message}`), { status: 507, cause: e }); }
-  for (const fn of listeners) { try { fn(job, 'created'); } catch (e) { slog('error', 'publish listener failed', { err: e.message }); } }
-  return job;
 }
+/** Inserts several jobs in one write: all of them are saved, or none (a failed write leaves the queue as it was). */
+export function insertJobs(list) {
+  const now = new Date().toISOString();
+  const made = list.map((f) => newJob(f, now));
+  for (const j of made) load().set(j.id, j);
+  try { if (made.length) persist(); }
+  catch (e) {
+    for (const j of made) load().delete(j.id);
+    throw Object.assign(new Error(`مش قادر أحفظ مهمة النشر على الجهاز: ${e.message}`), { status: 507, cause: e });
+  }
+  for (const job of made) for (const fn of listeners) { try { fn(job, 'created'); } catch (e) { slog('error', 'publish listener failed', { err: e.message }); } }
+  return made;
+}
+export const insertJob = (fields) => insertJobs([fields])[0];
 
 export function setStatus(job, status, { note = '', ...patch } = {}) {
   if (!canMove(job.status, status)) throw Object.assign(new Error(`ما ينفعش تنقل المهمة من «${job.status}» لـ «${status}»`), { status: 409 });

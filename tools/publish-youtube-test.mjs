@@ -17,7 +17,7 @@ Object.assign(process.env, {
   RS_DATA_DIR: path.join(TMP, 'data'), RS_VAULT_KEY: Buffer.alloc(32, 9).toString('base64'),
   YOUTUBE_CLIENT_ID: 'cid.apps.googleusercontent.com', YOUTUBE_CLIENT_SECRET: 'csecret-XYZ-123',
   YT_AUTH_URL: `${MOCK}/yt/auth`, YT_TOKEN_URL: `${MOCK}/yt/token`, YT_REVOKE_URL: `${MOCK}/yt/revoke`, YT_API_URL: `${MOCK}/yt/api`, YT_UPLOAD_URL: `${MOCK}/yt/upload`,
-  YT_CHUNK_BYTES: String(256 * 1024), YT_BACKOFF_MS: '10', RS_PUBLISH_BACKOFF_MS: '20',
+  YT_CHUNK_BYTES: String(256 * 1024), YT_BACKOFF_MS: '10', RS_PUBLISH_BACKOFF_MS: '20', YT_TRANSIENT_RETRIES: '5', // pinned: not taken from the shell
 });
 
 const procs = [];
@@ -481,7 +481,7 @@ await test('round 2: after a stop, a playlist insert that already happened is no
 });
 
 /** Runs fn with fewer local probe retries (keeps the waits short). */
-async function fewRetries(fn) { process.env.YT_TRANSIENT_RETRIES = '2'; try { return await fn(); } finally { delete process.env.YT_TRANSIENT_RETRIES; } }
+async function fewRetries(fn) { const was = process.env.YT_TRANSIENT_RETRIES; process.env.YT_TRANSIENT_RETRIES = '2'; try { return await fn(); } finally { process.env.YT_TRANSIENT_RETRIES = was; } }
 /** failChunks entries that let every chunk but the last one through. */
 const untilLast = () => Array(Math.ceil(fs.statSync(video).size / (256 * 1024)) - 1).fill({});
 
@@ -570,6 +570,136 @@ await test('merge review: choosing a design updates a video published before the
   const t = (await stats()).thumbs.at(-1);
   assert.equal(t.videoId, 'mockVidLEGACY');
   assert.equal(P.getProject(p.id).publish.thumbnail.file, 'thumb-2.jpg');
+});
+
+// ---- round 4 of the review ----------------------------------------------------------------
+await test('round 4: a saved channel that is not linked waits for it; nothing goes to the default channel', async () => {
+  await reset();
+  const p = renderedProject('قناة مش مربوطة');
+  P.setPublishing(p.id, { targets: ['youtube:UCgone'] });
+  const before = (await stats()).sessions;
+  const r = P.publishProject(p.id, { channels: [], metadata: { youtube: { madeForKids: 'no' } } });
+  assert.equal(r.jobs.length, 1);
+  assert.equal(r.jobs[0].accountId, 'UCgone');
+  assert.equal(r.jobs[0].status, 'awaiting_account');
+  await sleep(150);
+  assert.equal((await stats()).sessions, before, 'no upload to the default channel');
+  await Q.cancelJob(r.jobs[0].id);
+});
+
+const tokenFile = () => path.join(process.env.RS_DATA_DIR, 'youtube-token.json');
+function expireToken(id) { const raw = JSON.parse(fs.readFileSync(tokenFile(), 'utf8')); raw.accounts[id].expiry = 0; fs.writeFileSync(tokenFile(), JSON.stringify(raw)); }
+
+await test('round 4: a 429 from the token endpoint is retryable (with its Retry-After), not "relink the channel"', async () => {
+  await reset();
+  expireToken('UCmock');
+  await control({ refreshFailNext: 'rate_limit_exceeded', refreshFailStatus: 429, refreshRetryAfter: 3 });
+  await assert.rejects(YT._accessTokenForTests({ channelId: 'UCmock' }), (e) => e.retryable && e.code === 'server' && e.retryAfterMs === 3000);
+  assert.ok(YT.youtubeStatus().channels.some((c) => c.id === 'UCmock'), 'still linked');
+});
+
+await test('round 4: cancelling a job while its token refresh hangs ends at once', async () => {
+  await reset();
+  expireToken('UCmock');
+  const held = (await stats()).refreshHeld || 0;
+  await control({ refreshHold: true });
+  const ctl = new AbortController();
+  const t0 = Date.now();
+  const up = YT.uploadVideo(video, META, { session: store(), signal: ctl.signal, channelId: 'UCmock' }).then(() => 'done', (e) => e);
+  await until('refresh held', async () => ((await stats()).refreshHeld || 0) > held);
+  ctl.abort('cancel');
+  const e = await up;
+  assert.notEqual(e, 'done', 'the upload stopped'); // fetch rejects with the abort reason itself
+  assert.ok(Date.now() - t0 < 2000, 'did not wait for the refresh');
+  await control({ releaseRefresh: true });
+});
+
+await test('round 4: an inherited name is never a linked channel (404, store unchanged)', async () => {
+  const before = fs.readFileSync(tokenFile(), 'utf8');
+  assert.throws(() => YT.setDefaultChannel('constructor'), (e) => e.status === 404);
+  await assert.rejects(YT.unlinkYoutube('constructor'), (e) => e.status === 404);
+  assert.equal(fs.readFileSync(tokenFile(), 'utf8'), before);
+});
+
+await test('round 4: unlink-all does not revoke a grant that was linked again during an earlier revoke', async () => {
+  await reset();
+  await linkChannel({ id: 'UCra', title: 'أ' });
+  await linkChannel({ id: 'UCrb', title: 'ب' });
+  await control({ revokeDelayMs: 300 });
+  const n0 = (await stats()).revokeRequests || 0;
+  const all = YT.unlinkYoutube();
+  await until('first revoke started', async () => ((await stats()).revokeRequests || 0) > n0);
+  const first = (await stats()).revoking;
+  const again = first === 'mock-refresh-UCrb' ? { id: 'UCra', title: 'أ' } : { id: 'UCrb', title: 'ب' };
+  await linkChannel(again); // same grant as before (the mock reuses it per channel)
+  await all;
+  await control({ revokeDelayMs: 0 });
+  assert.ok(!(await stats()).revoked.includes(`mock-refresh-${again.id}`), 'the relinked grant was not revoked');
+  assert.ok(YT.youtubeStatus().channels.some((c) => c.id === again.id));
+  await linkChannel({ id: 'UCmock', title: 'قناة تجريبية' }); // back to the default channel for the next tests
+  for (const c of YT.youtubeStatus().channels) if (c.id !== 'UCmock') await YT.unlinkYoutube(c.id);
+  YT.setDefaultChannel('UCmock');
+});
+
+await test('round 4: a regeneration during the upload (same file names) still puts the new design on the video', async () => {
+  await reset(); await control({ chunkDelayMs: 60 });
+  const p = withDesigns(renderedProject('توليد أثناء الرفع'));
+  p.thumbnails.options = p.thumbnails.options.map((o) => ({ ...o, gen: 'g1' }));
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { madeForKids: 'no' } } }).jobs[0];
+  await until('uploading', () => J.getJob(j.id).status === 'uploading');
+  // a new run rewrites thumb-1.jpg with a new design
+  p.thumbnails.options = p.thumbnails.options.map((o) => ({ ...o, gen: 'g2' }));
+  fs.writeFileSync(path.join(P.projectDir(p.id), 'thumb-1.jpg'), jpeg(333));
+  await control({ chunkDelayMs: 0 });
+  await until('published', () => J.getJob(j.id).status === 'published');
+  await until('new generation on the video', () => J.getJob(j.id).thumbnail?.gen === 'g2');
+  const t = (await stats()).thumbs.filter((x) => x.videoId === J.getJob(j.id).remote.id).at(-1);
+  assert.equal(t.bytes, 337);
+});
+
+await test('round 4: a user cancel after the video exists sends no later thumbnail update', async () => {
+  await reset(); await control({ thumbDelayMs: 600 });
+  const p = withDesigns(renderedProject('إلغاء من غير صورة بعدها'));
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { madeForKids: 'no' } } }).jobs[0];
+  await until('video uploaded', async () => (await last())?.bytes === fs.statSync(video).size && J.getJob(j.id).progress === 1);
+  await sleep(60);
+  P.getProject(p.id).thumbnails.chosen = 1; // another design chosen meanwhile
+  const r = await Q.cancelJob(j.id);
+  assert.equal(r.status, 'published');
+  await control({ thumbDelayMs: 0 });
+  await sleep(400);
+  assert.ok(!(await stats()).thumbs.some((x) => x.videoId === r.remote.id && x.bytes === 226), 'design 2 was not sent after the cancel');
+});
+
+await test('round 4: a video published before the queue gets the new choice even when the project has newer jobs', async () => {
+  await reset();
+  const p = withDesigns(renderedProject('قديم وجديد'));
+  p.publish = { status: 'done', videoId: 'mockVidOLD', url: 'https://youtu.be/mockVidOLD', log: [] };
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'], mode: 'review', onInvalid: 'keep', metadata: { youtube: { madeForKids: 'no' } } }).jobs[0];
+  await P.chooseThumbnail(p.id, 1);
+  assert.ok((await stats()).thumbs.some((x) => x.videoId === 'mockVidOLD' && x.bytes === 226));
+  Q.rejectJob(j.id);
+});
+
+await test('round 4: an unconfirmed upload cannot be edited into a new upload, nor retried', async () => {
+  await reset();
+  const p = renderedProject('مش مؤكد');
+  const st = store();
+  await control({ failChunks: [...untilLast(), { drop: 'after' }], failProbes: 50 });
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'], metadata: { youtube: { madeForKids: 'no' } } }).jobs[0];
+  // the queue job: make it look like the unconfirmed case (finalizing session, failed with code unconfirmed)
+  await until('settled', () => ['recovering', 'failed', 'published'].includes(J.getJob(j.id).status), 20000);
+  await Q.cancelJob(j.id).catch(() => {});
+  const k = J.insertJob({ projectId: p.id, platform: 'youtube', accountId: 'UCmock', video: J.getJob(j.id).video, metadata: J.getJob(j.id).metadata, status: 'ready', dedupeKey: 'unconfirmed-test', duplicateOf: j.id });
+  J.setSession(k, { uri: 'http://127.0.0.1:4393/yt/session/x', size: 1, mtimeMs: 1, offset: 0, finalizing: true, createdAt: Date.now() });
+  J.setStatus(k, 'uploading', {}); J.setStatus(k, 'failed', { error: { code: 'unconfirmed', message: 'x' } });
+  const sessions = (await stats()).sessions;
+  assert.throws(() => Q.updateJob(k.id, { metadata: { title: 'جديد' } }), (e) => e.status === 409);
+  assert.ok(J.getJob(k.id).session, 'session kept');
+  assert.throws(() => Q.retryJob(k.id), (e) => e.status === 409);
+  await sleep(100);
+  assert.equal((await stats()).sessions, sessions, 'no new upload');
+  void st;
 });
 
 await test('secrets: session URLs and tokens never reach logs, job JSON or the API copy', async () => {
