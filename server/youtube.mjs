@@ -155,11 +155,12 @@ async function accessToken({ force = false, channelId = null } = {}) {
   } catch (e) { throw Object.assign(new Error(`مش قادر أوصل لـ Google لتجديد الصلاحية: ${e.message}`), { code: 'network', retryable: true }); }
   const j = await res.json().catch(() => ({}));
   if (!res.ok) {
+    // any refusal belongs to the link this request used: if the channel was relinked meanwhile, use the new link
+    const s2 = readStore();
+    if (s2.accounts[acc.id] && !sameLink(s2.accounts[acc.id], t)) return accessToken({ force: false, channelId: acc.id });
     // revoked or expired consent: only this channel is unlinked; the queue waits for it to be linked again
     if (j.error === 'invalid_grant') {
-      // only if the channel still holds the grant this request used: a relink meanwhile must not be undone
-      const s2 = readStore();
-      if (!sameLink(s2.accounts[acc.id], t)) return accessToken({ force: false, channelId: acc.id });
+      if (!s2.accounts[acc.id]) throw Object.assign(new Error('القناة دي اتفك ربطها — اربطها تاني من الإعدادات ← يوتيوب'), { code: 'auth' });
       delete s2.accounts[acc.id]; writeStore(s2);
       throw Object.assign(new Error(`صلاحية الربط بقناة «${channelOf(acc.id, t).title}» انتهت أو اتسحبت — اربط القناة تاني`), { code: 'auth' });
     }
@@ -200,7 +201,7 @@ export function setDefaultChannel(channelId) {
 const LIMITS = { title: 100, descriptionBytes: 5000 }; // YouTube counts the description in UTF-8 bytes (an Arabic letter = 2)
 /** The longest prefix of `s` that fits in `max` UTF-8 bytes, cut on a character boundary. */
 /** The description limit in bytes: the configured one (data/publish/capabilities.json), else YouTube's. */
-function descriptionLimit() {
+export function descriptionLimit() {
   const n = capabilitiesOf('youtube')?.limits?.descriptionMaxBytes;
   return Number.isFinite(n) && n > 0 ? n : LIMITS.descriptionBytes;
 }
@@ -337,25 +338,34 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
     throw await errorFrom(res, 'YouTube upload status');
   }
   /** After a transient failure: wait (backoff), then ask YouTube where it is. Never sends bytes until a probe answered. */
-  let transient = 0, hint = 0; // hint: a Retry-After that came with a failed probe
+  let transient = 0, hint = 0, lastProbeErr = null; // hint: a Retry-After that came with a failed probe
   async function recover(res) {
     for (;;) {
-      if (++transient > TRANSIENT_MAX()) throw res ? await errorFrom(res, 'YouTube upload') : ytError('الاتصال بـ YouTube بيقطع — هنحاول تاني بعد شوية', { code: 'network', retryable: true });
+      if (++transient > TRANSIENT_MAX()) {
+        if (res) throw await errorFrom(res, 'YouTube upload');
+        // the last probe failed too: its Retry-After (if any) goes to the queue's next attempt
+        throw lastProbeErr || ytError('الاتصال بـ YouTube بيقطع — هنحاول تاني بعد شوية', { code: 'network', retryable: true });
+      }
       const wait = Math.max(res ? retryAfter(res) : 0, hint, BACKOFF_MS() * 2 ** (transient - 1));
       hint = 0;
       log(`↻ ${res ? `YouTube رد ${res.status}` : 'الاتصال اتقطع'} — محاولة ${transient}/${TRANSIENT_MAX()} بعد ${Math.round(wait / 100) / 10} ث`);
       await sleep(wait, signal);
-      try { return await probe(s); }
+      try { const r = await probe(s); lastProbeErr = null; return r; }
       catch (e) {
         if (isAbort(e, signal) || !e.retryable) throw e; // a real error from the probe
-        res = null; hint = e.retryAfterMs || 0; // the probe failed too (still offline / 5xx): wait longer and ask again
+        res = null; hint = e.retryAfterMs || 0; lastProbeErr = e; // the probe failed too (still offline / 5xx): wait longer and ask again
       }
     }
   }
 
   let s = session.get();
-  // a session that already holds the video id is finished: never expire it (that would upload the video again)
-  if (s && !s.videoId && (s.size !== size || s.mtimeMs !== Math.round(st.mtimeMs) || Date.now() - (s.createdAt || 0) > SESSION_MAX_AGE)) {
+  // the last chunk may have reached YouTube before a stop, and YouTube no longer knows the session: whether the video
+  // exists cannot be confirmed, so nothing is uploaded again by itself (the user checks the channel first)
+  const unconfirmed = () => ytError('آخر جزء من الفيديو اتبعت قبل ما الرفع يقف، وجلسة YouTube انتهت — مش قادر أتأكد إن الفيديو اتنشر. بص على القناة: لو الفيديو مش موجود استخدم «انشر نسخة تانية»', { code: 'unconfirmed', retryable: false });
+  if (s?.finalizing && !s.videoId && (s.size !== size || s.mtimeMs !== Math.round(st.mtimeMs))) throw unconfirmed();
+  // a session that already holds the video id is finished, and one whose last chunk may have arrived is checked with
+  // YouTube below: neither is expired by age (that could upload the video again)
+  if (s && !s.videoId && !s.finalizing && (s.size !== size || s.mtimeMs !== Math.round(st.mtimeMs) || Date.now() - (s.createdAt || 0) > SESSION_MAX_AGE)) {
     log('↻ جلسة الرفع القديمة مش صالحة (الملف اتغير أو الجلسة قديمة) — هنبدأ جلسة جديدة');
     session.clear(); s = null;
   }
@@ -364,7 +374,10 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
   else if (s) {
     const pr = await probe(s);
     if (pr.complete) result = pr.complete;
-    else if (pr.expired) { log('↻ جلسة الرفع انتهت عند YouTube — هنبدأ جلسة جديدة'); session.clear(); s = null; }
+    else if (pr.expired) {
+      if (s.finalizing) throw unconfirmed();
+      log('↻ جلسة الرفع انتهت عند YouTube — هنبدأ جلسة جديدة'); session.clear(); s = null;
+    }
     else { offset = pr.offset; log(`↻ استكمال الرفع من ${Math.round((100 * offset) / size)}%`); onProgress(offset / size); }
   }
   if (!result && !s) s = await startSession();
@@ -373,10 +386,17 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
   const CHUNK = Math.max(1, Math.round((Number(process.env.YT_CHUNK_BYTES) || 8 * 1024 * 1024) / KB256)) * KB256;
   const fd = result ? null : fs.openSync(file, 'r');
   try {
-    let authRetries = 0, restarted = 0;
+    let authRetries = 0, restarted = 0, finalUnanswered = false; // the last chunk was sent and got no clear answer
     while (!result) {
       if (signal?.aborted) throw Object.assign(new Error('cancelled'), { name: 'AbortError' });
       const len = Math.min(CHUNK, size - offset);
+      if (offset + len === size && !s.finalizing) {
+        // the last chunk can complete the video: save that first, so a stop that loses the answer (and an expired
+        // session after a long stop) never leads to a second upload of a video that may already exist
+        s = { ...s, offset, finalizing: true };
+        try { session.set(s); }
+        catch (e) { throw ytError(`مش قادر أحفظ حالة الرفع على الجهاز: ${e.message}`, { code: 'storage', retryable: true }); }
+      }
       const buf = Buffer.alloc(len);
       fs.readSync(fd, buf, 0, len, offset);
       let res;
@@ -402,6 +422,7 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
         continue;
       }
       if (res && (res.status === 404 || res.status === 410)) { // the session expired: a new one, from byte 0
+        if (finalUnanswered) throw unconfirmed();
         if (++restarted > 1) throw ytError('جلسة الرفع على YouTube بتنتهي على طول — جرّب تاني بعدين', { code: 'expired', retryable: true });
         log('↻ جلسة الرفع انتهت — بنبدأ جلسة جديدة');
         session.clear();
@@ -409,15 +430,17 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
         continue;
       }
       if (res && !transientStatus(res.status)) throw await errorFrom(res, 'YouTube upload');
+      if (offset + len === size) finalUnanswered = true;
       // transient: wait, then ask YouTube where we are instead of resending blindly
       const pr = await recover(res);
       if (pr.complete) { result = pr.complete; break; }
       if (pr.expired) {
+        if (finalUnanswered) throw unconfirmed();
         if (++restarted > 1) throw ytError('جلسة الرفع على YouTube بتنتهي على طول — جرّب تاني بعدين', { code: 'expired', retryable: true });
         log('↻ جلسة الرفع انتهت — بنبدأ جلسة جديدة');
         session.clear(); s = await startSession(); offset = 0; continue;
       }
-      offset = pr.offset; session.set({ ...s, offset }); onProgress(offset / size);
+      offset = pr.offset; finalUnanswered = false; session.set({ ...s, offset }); onProgress(offset / size); // YouTube answered: not complete
     }
   } finally { if (fd !== null) fs.closeSync(fd); }
   onProgress(1);
@@ -441,8 +464,10 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
       // after a stop, the insert may have happened without being recorded: YouTube allows duplicates, so look first
       if (resumedDone) {
         const q = await fetch(`${URLS().api}/playlistItems?part=id&playlistId=${encodeURIComponent(meta.playlistId)}&videoId=${encodeURIComponent(videoId)}`, { signal, headers: authed() });
-        const found = q.ok ? ((await q.json().catch(() => ({}))).items || []).length > 0 : false;
-        if (found) { mark('playlistDone'); throw Object.assign(new Error('already in the playlist'), { skip: true }); }
+        const body = q.ok ? await q.json().catch(() => null) : null;
+        // only a valid answer says the video is not there yet; otherwise inserting could add it twice
+        if (!Array.isArray(body?.items)) throw new Error(`مش قادر أتأكد إن الفيديو مش في القائمة بالفعل (${q.ok ? 'رد غير مفهوم' : q.status}) — ضيفه بإيدك لو مش موجود`);
+        if (body.items.length) { mark('playlistDone'); throw Object.assign(new Error('already in the playlist'), { skip: true }); }
       }
       const res = await fetch(`${URLS().api}/playlistItems?part=snippet`, { method: 'POST', signal, headers: authed({ 'Content-Type': 'application/json' }), body: JSON.stringify({ snippet: { playlistId: meta.playlistId, resourceId: { kind: 'youtube#video', videoId } } }) });
       if (!res.ok) warnings.push(`الفيديو اتنشر بس ما اتضافش لقائمة التشغيل: ${(await errorFrom(res, 'playlist')).message}`);

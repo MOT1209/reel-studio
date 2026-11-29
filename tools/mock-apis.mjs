@@ -263,12 +263,13 @@ async function youtubeMock(req, res, url) {
   const scopeOf = () => yt.tokens.get(auth.replace(/^Bearer /, ''))?.scope || BASE_SCOPE;
   // test controls: revoke every access token after N more chunks / reject every token
   if (p === '/yt/_control' && req.method === 'POST') {
-    const { expireNow, ...o } = JSON.parse((await readBody(req)).toString() || '{}');
+    const { expireNow, releaseRefresh, ...o } = JSON.parse((await readBody(req)).toString() || '{}');
     if (expireNow) yt.sessions.clear(); // every open session is gone (YouTube expired them)
+    if (releaseRefresh) { const r = yt.heldRefresh; yt.heldRefresh = null; r?.(); } // answer the held refresh now
     Object.assign(yt, o);
     return json(res, 200, { ok: true });
   }
-  if (p === '/yt/_reset' && req.method === 'POST') { Object.assign(yt, { thumbDelayMs: 0, failProbes: 0, probe401: 0, probeExpire: 0, probeRetryAfter: 0, refreshDelayMs: 0, refreshFailNext: null, failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, denyAll: false, revokeAfterChunks: 0, last: null, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [], revoked: [] }); yt.sessions.clear(); return json(res, 200, { ok: true }); }
+  if (p === '/yt/_reset' && req.method === 'POST') { Object.assign(yt, { thumbDelayMs: 0, failProbes: 0, probe401: 0, probeExpire: 0, probeRetryAfter: 0, refreshDelayMs: 0, refreshFailNext: null, refreshHold: false, playlistLookupFail: 0, failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, denyAll: false, revokeAfterChunks: 0, last: null, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [], revoked: [] }); yt.sessions.clear(); return json(res, 200, { ok: true }); }
   if (p === '/yt/_stats') return json(res, 200, { ...yt.stats, playlist: yt.playlist, thumbs: yt.thumbs, revoked: yt.revoked || [], open: [...yt.sessions.values()].filter((x) => !x.done).length });
   if (p === '/yt/auth' && req.method === 'GET') { // consent screen → immediate "Allow"
     const q = url.searchParams;
@@ -290,11 +291,13 @@ async function youtubeMock(req, res, url) {
       channel = { ...c.channel, scope: c.scope };
       refresh = channel.id === MOCK_CHANNEL.id ? 'mock-refresh' : `mock-refresh-${channel.id}`;
       yt.refresh.set(refresh, channel);
-    } else if (f.get('grant_type') === 'refresh_token' && (yt.refreshDelayMs || yt.refreshFailNext)) {
-      // test control: a slow refresh (relink while it is in flight), optionally answered with an error
+    } else if (f.get('grant_type') === 'refresh_token' && (yt.refreshDelayMs || yt.refreshFailNext || yt.refreshHold)) {
+      // test control: a slow refresh (relink while it is in flight), optionally answered with an error;
+      // refreshHold keeps it until POST /yt/_control { releaseRefresh: true } (stats.refreshHeld says it arrived)
       const fail = yt.refreshFailNext; yt.refreshFailNext = null;
       const delay = yt.refreshDelayMs; yt.refreshDelayMs = 0;
-      await new Promise((r) => setTimeout(r, delay));
+      if (yt.refreshHold) { yt.refreshHold = false; yt.stats.refreshHeld = (yt.stats.refreshHeld || 0) + 1; await new Promise((r) => { yt.heldRefresh = r; }); }
+      else await new Promise((r) => setTimeout(r, delay));
       if (fail) return json(res, 400, { error: fail });
       if (!yt.refresh.has(f.get('refresh_token'))) return json(res, 400, { error: 'invalid_grant' });
       channel = yt.refresh.get(f.get('refresh_token'));
@@ -336,6 +339,7 @@ async function youtubeMock(req, res, url) {
   }
   if (p === '/yt/api/playlistItems' && req.method === 'GET') {
     if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
+    if (yt.playlistLookupFail) { const st = yt.playlistLookupFail; yt.playlistLookupFail = 0; return json(res, st, { error: { message: 'mock lookup failure', errors: [{ reason: 'backendError' }] } }); }
     const items = yt.playlist.filter((x) => x.playlistId === url.searchParams.get('playlistId') && (!url.searchParams.get('videoId') || x.videoId === url.searchParams.get('videoId')));
     return json(res, 200, { items: items.map((x, i) => ({ id: `pli-${i}`, snippet: { playlistId: x.playlistId, resourceId: { videoId: x.videoId } } })) });
   }

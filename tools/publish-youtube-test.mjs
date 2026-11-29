@@ -425,24 +425,30 @@ await test('round 2: a refresh that finishes after a relink (same refresh token 
   await linkChannel({ id: 'UCgen', title: 'قناة الجيل' });
   const file = path.join(process.env.RS_DATA_DIR, 'youtube-token.json');
   const expire = () => { const raw = JSON.parse(fs.readFileSync(file, 'utf8')); raw.accounts.UCgen.expiry = 0; fs.writeFileSync(file, JSON.stringify(raw)); };
+  /** Starts a refresh, waits until the mock holds it, relinks, then releases it: no timing assumptions. */
+  async function raced(fail) {
+    expire();
+    const held = (await stats()).refreshHeld || 0;
+    await control({ refreshHold: true, ...(fail ? { refreshFailNext: fail } : {}) });
+    const pending = YT._accessTokenForTests({ channelId: 'UCgen' });
+    const outcome = pending.then((v) => ({ v }), (e) => ({ e })); // handler attached before the answer is released
+    await until('the old refresh reached the mock', async () => ((await stats()).refreshHeld || 0) > held);
+    await linkChannel({ id: 'UCgen', title: 'قناة الجيل' }); // relink while the refresh is in flight (Google returns the same refresh token)
+    const gen = JSON.parse(fs.readFileSync(file, 'utf8')).accounts.UCgen.linkGen;
+    await control({ releaseRefresh: true });
+    return { ...(await outcome), gen };
+  }
   // a successful but stale refresh
-  expire();
-  await control({ refreshDelayMs: 300 });
-  const pending = YT._accessTokenForTests({ channelId: 'UCgen' });
-  await sleep(60);
-  await linkChannel({ id: 'UCgen', title: 'قناة الجيل' }); // relink while the refresh is in flight (Google returns the same refresh token)
-  const genAfter = JSON.parse(fs.readFileSync(file, 'utf8')).accounts.UCgen.linkGen;
-  const tokAfter = await YT._accessTokenForTests({ channelId: 'UCgen' });
-  const got = await pending;
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).accounts.UCgen.linkGen, genAfter, 'the new link was not overwritten');
-  assert.equal(got, tokAfter, 'the caller got the new link’s token');
+  const a = await raced(null);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).accounts.UCgen.linkGen, a.gen, 'the new link was not overwritten');
+  assert.ok(!a.e, a.e?.message);
+  assert.equal(a.v, await YT._accessTokenForTests({ channelId: 'UCgen' }), 'the caller got the new link’s token');
   // an invalid_grant answer that belongs to the old link
-  expire();
-  await control({ refreshDelayMs: 300, refreshFailNext: 'invalid_grant' });
-  const pending2 = YT._accessTokenForTests({ channelId: 'UCgen' });
-  await sleep(60);
-  await linkChannel({ id: 'UCgen', title: 'قناة الجيل' });
-  await pending2;
+  const b = await raced('invalid_grant');
+  assert.ok(!b.e, 'the new link answers instead: ' + b.e?.message);
+  // any other refusal of the old link (e.g. invalid_client, fixed meanwhile) does not count against the new link
+  const c = await raced('invalid_client');
+  assert.ok(!c.e, 'the new link answers instead: ' + c.e?.message);
   assert.ok(YT.youtubeStatus().channels.some((c) => c.id === 'UCgen'), 'the relinked channel is still linked');
   await YT.unlinkYoutube('UCgen');
 });
@@ -472,6 +478,54 @@ await test('round 2: after a stop, a playlist insert that already happened is no
   const x = await stats();
   assert.equal(x.playlistRequests, before, 'no second insert');
   assert.equal(x.playlist.length, 1);
+});
+
+/** Runs fn with fewer local probe retries (keeps the waits short). */
+async function fewRetries(fn) { process.env.YT_TRANSIENT_RETRIES = '2'; try { return await fn(); } finally { delete process.env.YT_TRANSIENT_RETRIES; } }
+/** failChunks entries that let every chunk but the last one through. */
+const untilLast = () => Array(Math.ceil(fs.statSync(video).size / (256 * 1024)) - 1).fill({});
+
+await test('round 3: the last probe’s Retry-After reaches the queue when the probe budget runs out', async () => {
+  await reset(); await control({ failChunks: [{ status: 503 }], failProbes: 50, probeRetryAfter: 1 });
+  await fewRetries(() => assert.rejects(YT.uploadVideo(video, META, { session: store() }), (e) => e.retryable && e.retryAfterMs >= 1000));
+});
+
+await test('round 3: a failed playlist lookup after a stop never inserts (it could add the video twice)', async () => {
+  await reset();
+  const st = store();
+  const r = await YT.uploadVideo(video, { ...META, playlistId: 'PLlookup' }, { session: st, channelId: 'UCmock' });
+  const { playlistDone, ...rest } = st.get();
+  st.set(rest);
+  const before = (await stats()).playlistRequests;
+  await control({ playlistLookupFail: 503 });
+  const r2 = await YT.uploadVideo(video, { ...META, playlistId: 'PLlookup' }, { session: st, channelId: 'UCmock' });
+  assert.equal(r2.videoId, r.videoId);
+  assert.equal((await stats()).playlistRequests, before, 'no insert without a confirmed answer');
+  assert.ok(r2.warnings.some((w) => /أتأكد/.test(w)), r2.warnings.join());
+  assert.equal((await stats()).playlist.length, 1);
+});
+
+await test('round 3: a stop after the last chunk was sent + an expired session → no second upload, a clear message', async () => {
+  await reset();
+  const st = store();
+  // the connection drops after YouTube stored the last chunk (the answer is lost)
+  await control({ failChunks: [...untilLast(), { drop: 'after' }], failProbes: 50 });
+  await fewRetries(() => assert.rejects(YT.uploadVideo(video, META, { session: st }), (e) => e.retryable));
+  assert.ok(st.get()?.finalizing, 'the last chunk was marked before it was sent');
+  // a long stop: the session is old and YouTube no longer knows it
+  st.set({ ...st.get(), createdAt: Date.now() - 9 * 24 * 3600e3 });
+  await control({ failProbes: 0, expireNow: true });
+  const sessions = (await stats()).sessions;
+  await assert.rejects(YT.uploadVideo(video, META, { session: st }), (e) => e.code === 'unconfirmed' && !e.retryable);
+  assert.equal((await stats()).sessions, sessions, 'no new upload session');
+  // an unanswered last chunk whose session expires in the same run is not re-uploaded either
+  await reset(); await control({ failChunks: [...untilLast(), { drop: 'after' }], probeExpire: 1 });
+  await assert.rejects(YT.uploadVideo(video, META, { session: store() }), (e) => e.code === 'unconfirmed');
+  assert.equal((await stats()).sessions, 1);
+  // while a last chunk refused outright with 404 (nothing stored) still starts a new session
+  await reset(); await control({ failChunks: [...untilLast(), { status: 404 }] });
+  const ok = await YT.uploadVideo(video, META, { session: store() });
+  assert.ok(ok.videoId);
 });
 
 const jpeg = (n) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(n, 7)]);

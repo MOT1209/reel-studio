@@ -72,6 +72,7 @@ function merge(base, over, where = '') {
     for (const [k, v] of Object.entries(over)) out[k] = merge(base[k], v, `${where}.${k}`);
     return out;
   }
+  if (ko === 'number' && where.includes('.limits.') && !(over > 0)) { slog('warn', `publish/capabilities.json: ${where.slice(1)} ignored (a limit must be a positive number)`); return base; }
   if (base === undefined || kb === ko || (kb === 'null' && ['number', 'string'].includes(ko))) { // a null default may get a value; a value never becomes null
     if (ko === 'array' && kb === 'array' && over.some((x) => kind(x) !== kind(base[0] ?? x))) { slog('warn', `publish/capabilities.json: ${where.slice(1)} ignored (wrong item type)`); return base; }
     return over;

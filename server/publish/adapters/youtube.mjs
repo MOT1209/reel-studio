@@ -1,7 +1,7 @@
 // YouTube adapter for the publishing queue. OAuth and the Data API calls live in server/youtube.mjs.
 import fs from 'node:fs';
 import path from 'node:path';
-import { youtubeStatus, uploadVideo, videoMetadata } from '../../youtube.mjs';
+import { youtubeStatus, uploadVideo, videoMetadata, descriptionLimit } from '../../youtube.mjs';
 import { capabilitiesOf } from '../registry.mjs';
 
 const caps = () => capabilitiesOf('youtube');
@@ -26,7 +26,8 @@ export default {
     if (!String(m.title || '').trim()) errors.push('العنوان فاضي');
     if (String(m.title || '').length > L.titleMax) errors.push(`العنوان أطول من ${L.titleMax} حرف`);
     if (/[<>]/.test(m.title || '')) errors.push('YouTube مش بيقبل < أو > في العنوان');
-    if (Buffer.byteLength(String(m.description || '')) > L.descriptionMaxBytes) errors.push(`الوصف أطول من المسموح (${L.descriptionMaxBytes} بايت — الحرف العربي بياخد 2 بايت، يعني حوالي ${Math.floor(L.descriptionMaxBytes / 2)} حرف عربي)`);
+    const DMAX = descriptionLimit(); // the same limit the generated description is cut to
+    if (Buffer.byteLength(String(m.description || '')) > DMAX) errors.push(`الوصف أطول من المسموح (${DMAX} بايت — الحرف العربي بياخد 2 بايت، يعني حوالي ${Math.floor(DMAX / 2)} حرف عربي)`);
     if (/[<>]/.test(m.description || '')) errors.push('YouTube مش بيقبل < أو > في الوصف');
     if ((m.tags || []).join(',').length > L.tagsTotalMax) errors.push(`التاجات مع بعض أطول من ${L.tagsTotalMax} حرف`);
     if (!caps().privacy.includes(m.privacy)) errors.push('الخصوصية لازم تكون private أو unlisted أو public');

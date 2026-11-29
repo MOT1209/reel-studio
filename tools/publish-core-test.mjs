@@ -420,7 +420,8 @@ await test('round 2: a metadata edit and dropping the upload session are one wri
     assert.equal(job(j.id).session, session, 'session kept');
     assert.notEqual(job(j.id).metadata.title, 'جديد', 'metadata kept');
   } finally { fix(); }
-  Q.updateJob(j.id, { metadata: { title: 'جديد' } });
+  const writes = await writesDuring(() => Q.updateJob(j.id, { metadata: { title: 'جديد' } }));
+  assert.equal(writes, 1, 'the edit and the dropped session are a single write');
   assert.equal(job(j.id).session, null);
   assert.equal(job(j.id).metadata.title, 'جديد');
 });
@@ -465,6 +466,140 @@ await test('round 2: an override cannot set a required limit to null', async () 
     assert.equal(R.capabilitiesOf('youtube').limits.titleMax, 100);
     assert.equal(R.capabilitiesOf('youtube').limits.tagsTotalMax, 400);
   } finally { fs.rmSync(f); }
+});
+
+// ---- round 3 of the review ---------------------------------------------------------------
+/** Counts the store writes made while fn runs. */
+async function writesDuring(fn) {
+  const real = J._fsx.write;
+  let n = 0;
+  J._fsx.write = (...a) => { n++; return real(...a); };
+  try { await fn(); } finally { J._fsx.write = real; }
+  return n;
+}
+
+await test('round 3: a repeated job id is backed up; the first record wins', async () => {
+  await Q.shutdown();
+  const saved = fs.readFileSync(STORE, 'utf8');
+  const raw = JSON.parse(saved);
+  const first = raw.jobs[0];
+  raw.jobs.push({ ...first, title: 'نسخة مكررة' });
+  const text = JSON.stringify(raw);
+  fs.writeFileSync(STORE, text);
+  J._reload();
+  assert.equal(J.getJob(first.id).title, first.title, 'first record kept');
+  const backups = fs.readdirSync(PUB).filter((f) => f.startsWith('jobs.json.backup-'));
+  assert.equal(backups.length, 1, 'the whole file was copied aside');
+  assert.equal(fs.readFileSync(path.join(PUB, backups[0]), 'utf8'), text);
+  fs.rmSync(path.join(PUB, backups[0]));
+  fs.writeFileSync(STORE, saved);
+  J._reload();
+  assert.equal(fs.readdirSync(PUB).filter((f) => f.startsWith('jobs.json.backup-')).length, 0, 'unique ids: no backup');
+  Q.init();
+});
+
+await test('round 3: an edit is one write; a new time and its queue status are saved together', async () => {
+  const p = renderedProject('تعديل الميعاد');
+  const j = Q.createJobs({ projectId: p.id, targets: ['fake-b'], scheduledAt: new Date(Date.now() + 3600e3).toISOString() }).jobs[0];
+  assert.equal(j.status, 'scheduled');
+  const fix = breakStore();
+  try {
+    assert.throws(() => Q.updateJob(j.id, { scheduledAt: new Date(Date.now() - 1000).toISOString(), metadata: { title: 'جديد' } }), (e) => e.status === 507);
+    assert.equal(job(j.id).status, 'scheduled');
+    assert.ok(Date.parse(job(j.id).scheduledAt) > Date.now(), 'the old time is kept with the old status');
+  } finally { fix(); }
+  const writes = await writesDuring(() => Q.updateJob(j.id, { scheduledAt: new Date(Date.now() + 7200e3).toISOString(), metadata: { title: 'جديد' } }));
+  assert.equal(writes, 1, 'metadata, time and status in one write');
+  assert.equal(job(j.id).metadata.title, 'جديد');
+  await Q.cancelJob(j.id);
+});
+
+await test('round 3: approving a review job created before the account was linked binds that account', async () => {
+  B.linked = false;
+  const p = renderedProject('مراجعة قبل الربط');
+  const j = Q.createJobs({ projectId: p.id, targets: ['fake-b'], mode: 'review', onInvalid: 'keep' }).jobs[0];
+  assert.equal(j.status, 'awaiting_review');
+  assert.equal(j.accountId, null);
+  B.linked = true;
+  Q.approveJob(j.id);
+  assert.equal(job(j.id).accountId, 'fake-b-acct', 'account bound in the approval');
+  assert.ok(job(j.id).dedupeKey.includes('fake-b-acct'), 'duplicate key follows the account');
+  await until('published', () => job(j.id).status === 'published');
+  // a second review job for the same render: approving it finds the published one
+  B.linked = false;
+  const k = Q.createJobs({ projectId: p.id, targets: ['fake-b'], mode: 'review', onInvalid: 'keep', allowDuplicate: false }).jobs[0];
+  B.linked = true;
+  assert.ok(k, 'created (not yet bound, so not a duplicate yet)');
+  Q.approveJob(k.id);
+  assert.equal(job(k.id).status, 'cancelled');
+  assert.equal(job(k.id).duplicateOf, j.id);
+});
+
+await test('round 3: a non-positive description limit override is ignored by generation and validation alike', async () => {
+  const f = path.join(PUB, 'capabilities.json');
+  fs.writeFileSync(f, JSON.stringify({ youtube: { limits: { descriptionMaxBytes: 0, titleMax: 90 } } }));
+  try {
+    assert.equal(R.capabilitiesOf('youtube').limits.descriptionMaxBytes, 5000);
+    assert.equal(R.capabilitiesOf('youtube').limits.titleMax, 90);
+    const yt = R.getAdapter('youtube');
+    const v = yt.validate({ metadata: { title: 'x', description: 'وصف قصير', privacy: 'private', madeForKids: false } }, {});
+    assert.ok(!v.errors.some((e) => /الوصف/.test(e)), v.errors.join());
+  } finally { fs.rmSync(f); }
+});
+
+await test('round 3: a failed recovery write at startup is retried; nothing starts before it is saved', async () => {
+  await Q.shutdown();
+  const p = renderedProject('استرجاع بعد قرص بايظ');
+  const j = Q.createJobs({ projectId: p.id, targets: ['fake-a'], scheduledAt: new Date(Date.now() + 3600e3).toISOString() }).jobs[0];
+  const raw = JSON.parse(fs.readFileSync(STORE, 'utf8'));
+  raw.jobs.find((x) => x.id === j.id).status = 'uploading';
+  raw.jobs.find((x) => x.id === j.id).scheduledAt = null;
+  fs.writeFileSync(STORE, JSON.stringify(raw));
+  J._reload();
+  const before = A.calls.length;
+  const fix = breakStore();
+  try {
+    Q.init();
+    await sleep(200);
+    assert.equal(job(j.id).status, 'uploading', 'not moved in memory');
+    assert.equal(A.calls.length, before, 'nothing started');
+  } finally { fix(); }
+  Q.init(); // the retry (the timer would do it after 10 s)
+  await until('resumed and published', () => job(j.id).status === 'published', 5000);
+});
+
+await test('round 3: a failed status write after the upload started is kept and retried until saved', async () => {
+  const p = renderedProject('حالة ما اتحفظتش');
+  let fix = null;
+  const realUpload = A.upload;
+  A.upload = async (jb, ctx) => {
+    if (!fix) { fix = breakStore(); throw Object.assign(new Error('503 مؤقت'), { retryable: true, code: 'server' }); }
+    return realUpload(jb, ctx);
+  };
+  try {
+    const j = Q.createJobs({ projectId: p.id, targets: ['fake-a'] }).jobs[0];
+    await until('failed attempt', () => fix);
+    await sleep(2500); // more than one retry of the write while the disk is still broken
+    assert.equal(job(j.id).status, 'uploading', 'still uploading in memory and on disk (not saved yet)');
+    fix(); fix = () => {};
+    await until('saved as recovering, then retried and published', () => job(j.id).status === 'published', 6000);
+    assert.ok(job(j.id).history.some((h) => h.status === 'recovering'));
+  } finally { A.upload = realUpload; }
+});
+
+await test('round 3: a "published" write that fails twice is still recorded once the disk works', async () => {
+  const p = renderedProject('نتيجة بعد محاولتين');
+  let fix = null;
+  const realUpload = A.upload;
+  A.upload = async (jb, ctx) => { const r = await realUpload(jb, ctx); fix = breakStore(); return r; };
+  try {
+    const j = Q.createJobs({ projectId: p.id, targets: ['fake-a'] }).jobs[0];
+    await until('uploaded', () => fix);
+    await sleep(2500); // the first deferred retry fails too
+    assert.equal(job(j.id).status, 'uploading');
+    fix(); fix = null;
+    await until('recorded', () => job(j.id).status === 'published', 5000);
+  } finally { A.upload = realUpload; if (fix) fix(); }
 });
 
 await Q.shutdown();

@@ -37,12 +37,12 @@ const validRecord = (j) => j && typeof j === 'object' && validJobId(j.id) && STA
   && Array.isArray(j.history) && Array.isArray(j.log);
 
 /** File operations the store relies on (tests replace them to simulate a failing disk). */
-export const _fsx = { rename: (a, b) => fs.renameSync(a, b), copy: (a, b) => fs.copyFileSync(a, b) };
+export const _fsx = { rename: (a, b) => fs.renameSync(a, b), copy: (a, b) => fs.copyFileSync(a, b), write: (f, data, o) => writeFileAtomic(f, data, o) };
 
 /**
  * Loads the store. Nothing is ever lost: a store that cannot be read (other than missing) is an error, not an empty
  * queue; a store that is not ours is moved aside first and only then replaced by an empty queue; a store with broken
- * records is copied aside whole before the valid records are used (the next write drops the broken ones).
+ * records (or a repeated id) is copied aside whole before the valid records are used (the next write drops the broken ones).
  */
 function load() {
   if (jobs) return jobs;
@@ -69,7 +69,7 @@ function load() {
     return jobs;
   }
   let bad = 0;
-  for (const j of raw.jobs) { if (validRecord(j)) next.set(j.id, j); else bad++; }
+  for (const j of raw.jobs) { if (validRecord(j) && !next.has(j.id)) next.set(j.id, j); else bad++; } // a repeated id: the first record wins
   if (bad) {
     const keep = `${FILE()}.backup-${Date.now()}`;
     try { _fsx.copy(FILE(), keep); }
@@ -84,7 +84,7 @@ function load() {
 }
 function persist() {
   fs.mkdirSync(path.dirname(FILE()), { recursive: true });
-  writeFileAtomic(FILE(), JSON.stringify({ version: 1, jobs: [...load().values()] }, null, 1), { mode: 0o600 });
+  _fsx.write(FILE(), JSON.stringify({ version: 1, jobs: [...load().values()] }, null, 1), { mode: 0o600 });
 }
 /**
  * Applies a change to a job and writes the store; if the write fails (disk full, permissions) the job is put back the
