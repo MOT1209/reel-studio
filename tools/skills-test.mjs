@@ -133,5 +133,8 @@ await test('MCP: loopback / private addresses need an explicit allowPrivate; pub
 });
 
 console.log(`\n${n} skills/MCP tests passed${failed ? `, ${failed} FAILED` : ''}`);
+// stop the servers first: after a render they keep writing (its thumbnails), and a folder deleted under a
+// running server fails with ENOTEMPTY or comes back
+await Promise.all(procs.map((p) => (p.exitCode !== null || p.signalCode ? null : new Promise((r) => { const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, 10000); p.once('exit', () => { clearTimeout(t); r(); }); p.kill(); }))));
 fs.rmSync(TMP, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);

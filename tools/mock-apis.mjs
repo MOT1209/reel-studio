@@ -249,7 +249,7 @@ async function stockMock(req, res, url) {
 // ---- fake YouTube ------------------------------------------------------------------------
 // test controls (POST /yt/_control): denyAll, revokeAfterChunks, failChunks (list of actions for the next chunk PUTs:
 // { status } answers with that status, { drop: 'before' | 'after' } cuts the connection before/after storing the bytes),
-// expireAll (every session answers 404), expireNow (drop the open sessions once), initFail ({ status, reason }), chunkDelayMs, thumbFail
+// expireAll (every session answers 404), expireNow (drop the open sessions once), initFail ({ status, reason }), chunkDelayMs, thumbFail / thumbForbidden
 // nextChannel ({ id, title }): the channel the next consent picks (default UCmock); refresh tokens are per channel
 const MOCK_CHANNEL = { id: 'UCmock', title: 'قناة تجريبية' };
 const BASE_SCOPE = 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly';
@@ -316,9 +316,14 @@ async function youtubeMock(req, res, url) {
   if (p === '/yt/upload/thumbnails/set' && req.method === 'POST') {
     if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
     const img = await readBody(req);
-    if (yt.thumbFail) return json(res, 403, { error: { message: 'The authenticated user doesnt have permissions to upload and set custom video thumbnails.', errors: [{ reason: 'forbidden' }] } });
-    yt.thumbs.push({ videoId: url.searchParams.get('videoId'), bytes: img.length, type: req.headers['content-type'] });
-    return json(res, 200, { items: [{ default: { url: 'https://i.ytimg.com/mock.jpg' } }] });
+    // thumbFail / thumbForbidden: a channel without phone verification (YouTube answers 403 forbidden)
+    if (yt.thumbFail || yt.thumbForbidden) return json(res, 403, { error: { message: 'The authenticated user doesnt have permissions to upload and set custom video thumbnails.', errors: [{ reason: 'forbidden' }] } });
+    // a JPEG starts with FF D8, a PNG with 89 50 4E 47; YouTube refuses anything over 2 MB
+    const isJpeg = img[0] === 0xff && img[1] === 0xd8, isPng = img[0] === 0x89 && img[1] === 0x50;
+    if (img.length > 2 * 1024 * 1024 || !(isJpeg || isPng)) return json(res, 400, { error: { message: 'bad image' } });
+    yt.thumb = { videoId: url.searchParams.get('videoId'), bytes: img.length, type: req.headers['content-type'], channel: chanOf().id };
+    yt.thumbs.push(yt.thumb);
+    return json(res, 200, { kind: 'youtube#thumbnailSetResponse', items: [{ default: { url: 'https://i.ytimg.com/mock.jpg' } }] });
   }
   if (p === '/yt/api/playlistItems' && req.method === 'POST') {
     if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
@@ -363,6 +368,7 @@ async function youtubeMock(req, res, url) {
     yt.last = { channel: s.channel, meta: s.meta, bytes: s.have, chunks: s.chunks, mp4: s.data.subarray(4, 8).toString(), sha1: crypto.createHash('sha1').update(s.data).digest('hex') };
     return finished();
   }
+  if (p === '/yt/_thumb') return json(res, 200, yt.thumb || null);
   if (p === '/yt/_last') return json(res, 200, yt.last);
   return json(res, 404, { error: 'mock yt: ' + p });
 }

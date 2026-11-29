@@ -264,7 +264,7 @@ await test('playlist + thumbnail after the upload; a refused thumbnail is a warn
   fs.writeFileSync(path.join(P.projectDir(q.id), 'thumb.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   const k = Q.createJobs({ projectId: q.id, targets: ['youtube'], metadata: { youtube: { thumbnail: 'thumb.png' } } }).jobs[0];
   await until('published', () => J.getJob(k.id).status === 'published');
-  assert.ok(J.getJob(k.id).warnings.some((w) => /الصورة المصغرة/.test(w)));
+  assert.ok(J.getJob(k.id).warnings.some((w) => /الصورة المصغّ?رة/.test(w)));
 });
 
 await test('restart during an upload: the job resumes the same YouTube session after the server comes back', async () => {

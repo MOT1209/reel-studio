@@ -43,8 +43,10 @@ export default {
   },
   async upload(job, ctx) {
     const m = job.metadata;
-    const thumbnailFile = m.thumbnail && THUMB_RE.test(m.thumbnail) ? path.join(path.dirname(ctx.file), path.basename(m.thumbnail)) : null;
+    // an explicit thumbnail for this job, else the design chosen for the project when the upload starts
+    const pick = m.thumbnail || ctx.thumbnail || '';
+    const thumbnailFile = pick && THUMB_RE.test(pick) ? path.join(path.dirname(ctx.file), path.basename(pick)) : null;
     const r = await uploadVideo(ctx.file, { ...m, thumbnailFile }, { privacy: m.privacy, signal: ctx.signal, onProgress: ctx.onProgress, session: ctx.session, log: ctx.log, channelId: job.accountId });
-    return { remoteId: r.videoId, url: r.url, privacy: r.privacy, warnings: r.warnings };
+    return { remoteId: r.videoId, url: r.url, privacy: r.privacy, warnings: r.warnings, thumbnail: r.thumbnail || null };
   },
 };

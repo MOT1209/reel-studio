@@ -42,10 +42,14 @@ function project(topic, options) {
   fs.writeFileSync(path.join(P.projectDir(p.id), 'video.mp4'), Buffer.alloc(2048, 3));
   return p;
 }
-async function finishRender(p) {
+async function finishRender(p, { expectJobs = null } = {}) {
+  const before = J.listJobs({ projectId: p.id }).length;
   await P.approve(p.id, 'render');
   await until('pipeline settled', () => !P.publicProject(P.getProject(p.id)).running);
-  await sleep(30);
+  // the jobs are created after the thumbnails were made (async): wait for them when some are expected
+  const mode = P.publicProject(P.getProject(p.id)).publishing.mode;
+  if (expectJobs ?? mode !== 'manual') await until('publishing jobs', () => J.listJobs({ projectId: p.id }).length > before, 8000).catch(() => {});
+  await sleep(50);
 }
 const jobsOf = (p) => J.listJobs({ projectId: p.id });
 

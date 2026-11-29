@@ -419,13 +419,41 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
       else mark('playlistDone');
     } catch (e) { if (!isAbort(e, signal)) warnings.push(`الفيديو اتنشر بس ما اتضافش لقائمة التشغيل: ${e.message}`); }
   }
+  let thumbnail = null;
   if (meta.thumbnailFile && !done2.thumbDone) {
     try {
-      const img = fs.readFileSync(meta.thumbnailFile);
-      const res = await fetch(`${URLS().upload}/thumbnails/set?videoId=${encodeURIComponent(videoId)}`, { method: 'POST', signal, headers: authed({ 'Content-Type': /\.png$/i.test(meta.thumbnailFile) ? 'image/png' : 'image/jpeg', 'Content-Length': String(img.length) }), body: img });
-      if (!res.ok) warnings.push(`الفيديو اتنشر بس الصورة المصغرة اترفضت (القنوات اللي مش متوثقة ما ينفعش ترفع صورة مصغرة): ${(await errorFrom(res, 'thumbnail')).message}`);
-      else mark('thumbDone');
-    } catch (e) { if (!isAbort(e, signal)) warnings.push(`الفيديو اتنشر بس الصورة المصغرة ما اترفعتش: ${e.message}`); }
+      await setThumbnail(videoId, meta.thumbnailFile, { signal, channelId });
+      mark('thumbDone');
+      thumbnail = { file: path.basename(meta.thumbnailFile), at: new Date().toISOString() };
+    } catch (e) {
+      if (isAbort(e, signal)) throw e;
+      thumbnail = { error: e.message };
+      warnings.push(`الفيديو اتنشر بس الصورة المصغّرة ما اترفعتش: ${e.message}`);
+    }
+  } else if (meta.thumbnailFile) thumbnail = { file: path.basename(meta.thumbnailFile), at: new Date().toISOString() };
+  return { videoId, url: `https://youtu.be/${videoId}`, privacy: result.status?.privacyStatus || privacy, warnings, thumbnail };
+}
+
+/**
+ * Sets a video's custom thumbnail (JPEG, ≤ 2 MB). YouTube allows custom thumbnails only on channels that verified a
+ * phone number; its refusal is turned into a message that says so.
+ */
+export async function setThumbnail(videoId, file, { signal, channelId = null } = {}) {
+  const body = fs.readFileSync(file);
+  if (body.length > 2 * 1024 * 1024) throw new Error('الصورة أكبر من 2 MB (حد يوتيوب)');
+  let token = await accessToken({ channelId });
+  const send = () => net(() => fetch(`${URLS().upload}/thumbnails/set?videoId=${encodeURIComponent(videoId)}&uploadType=media`, {
+    method: 'POST', signal,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': /\.png$/i.test(file) ? 'image/png' : 'image/jpeg', 'Content-Length': String(body.length) },
+    body,
+  }));
+  let res = await send();
+  if (res.status === 401) { token = await accessToken({ force: true, channelId }); res = await send(); }
+  if (res.ok) return true;
+  const j = await res.json().catch(() => ({}));
+  const reason = j.error?.errors?.[0]?.reason;
+  if (res.status === 403 && /forbidden|insufficientPermissions/i.test(reason || '')) {
+    throw new Error('يوتيوب رفض الصورة المصغّرة — القناة لازم تكون موثّقة برقم تليفون (youtube.com/verify)');
   }
-  return { videoId, url: `https://youtu.be/${videoId}`, privacy: result.status?.privacyStatus || privacy, warnings };
+  throw new Error(`YouTube thumbnail: ${j.error?.message || res.status}`);
 }

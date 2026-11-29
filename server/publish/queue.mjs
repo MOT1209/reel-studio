@@ -14,6 +14,7 @@ const err = (status, message, extra = {}) => Object.assign(new Error(message), {
 
 let deps = {
   getProject: () => null, projectDir: () => '', emit: () => {}, notify: () => {}, onProjectChange: () => {},
+  beforeUpload: async () => {}, thumbnailFor: () => null,
 };
 export function configure(d) { deps = { ...deps, ...d }; }
 
@@ -125,15 +126,16 @@ async function runJob(job, ctl) {
   J.setStatus(job, 'uploading', { attempts: job.attempts + 1, error: null, nextAttemptAt: null, note: resumed ? 'resume' : 'start' });
   jlog(job, `▶ ${resumed ? 'استكمال' : 'رفع'} على ${capabilitiesOf(job.platform)?.name || job.platform} «${acct.name || job.accountName || '?'}» — محاولة ${job.attempts}/${job.maxAttempts}`);
   try {
+    await deps.beforeUpload(job);
     const r = await adapter.upload(job, {
-      file, signal: ctl.signal,
+      file, signal: ctl.signal, thumbnail: deps.thumbnailFor(job.projectId),
       onProgress: (f) => J.setProgress(job, f),
       session: { get: () => J.sessionOf(job), set: (s) => J.setSession(job, s), clear: () => J.setSession(job, null) },
       log: (line) => jlog(job, line),
     });
     // "published" and dropping the upload session are one write: a stop in between can never lose both the session
     // (which knows the video id) and the result, so a resumed job never uploads the video twice
-    J.setStatus(job, 'published', { session: null, progress: 1, remote: { id: r.remoteId, url: r.url, privacy: r.privacy || null, at: new Date().toISOString() }, warnings: [...(job.warnings || []), ...(r.warnings || [])], note: 'published' });
+    J.setStatus(job, 'published', { session: null, thumbnail: r.thumbnail || null, progress: 1, remote: { id: r.remoteId, url: r.url, privacy: r.privacy || null, at: new Date().toISOString() }, warnings: [...(job.warnings || []), ...(r.warnings || [])], note: 'published' });
     jlog(job, `✔ اتنشر: ${r.url}${r.privacy ? ` (${r.privacy})` : ''}`);
     for (const w of r.warnings || []) jlog(job, `⚠ ${w}`);
     deps.notify(job.projectId, 'project.published', { platform: job.platform, job: job.id, videoId: r.remoteId, url: r.url, privacy: r.privacy || null, account: acct.name || job.accountName || null });
@@ -419,6 +421,7 @@ export function projectSummary(p) {
     jobStatus: cur.status, job: cur.id, platform: cur.platform, progress: cur.progress, error: cur.error?.message || null,
     videoId: lastDone?.remote?.id || null, url: lastDone?.remote?.url || null, privacy: lastDone?.remote?.privacy || null,
     channel: lastDone ? { id: lastDone.accountId, title: lastDone.accountName } : null, at: lastDone?.remote?.at || null,
+    thumbnail: lastDone?.thumbnail || null,
     log: cur.log, jobs: jobs.map(J.publicJob),
   };
 }

@@ -108,5 +108,8 @@ clearInterval(sampler);
 console.log('\nMEASUREMENTS ' + JSON.stringify(report, null, 1));
 console.log(`\n${n} perf tests passed${failed ? `, ${failed} FAILED` : ''}`);
 if (!process.env.PERF_ONLY) fs.writeFileSync(path.join(ROOT, 'output', 'perf-report.json'), JSON.stringify({ at: new Date().toISOString(), cpus: os.cpus().length, memGB: +(os.totalmem() / 1024 ** 3).toFixed(1), node: process.version, report }, null, 1));
+// stop the servers first: after a render they keep writing (its thumbnails), and a folder deleted under a
+// running server fails with ENOTEMPTY or comes back
+await Promise.all(procs.map((p) => (p.exitCode !== null || p.signalCode ? null : new Promise((r) => { const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, 10000); p.once('exit', () => { clearTimeout(t); r(); }); p.kill(); }))));
 fs.rmSync(TMP, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);
