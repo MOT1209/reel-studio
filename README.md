@@ -55,6 +55,8 @@ Then open **⚙ Settings** and add the keys you need:
 | **Timing** | Character-level LCS alignment so captions keep the script's spelling; Deepgram for uploads. Exports **SRT / VTT**. |
 | **Storyboard** | JSON scenes auto-repaired, then self-reviewed. Photo/video scenes pick a licensed asset from your library. |
 | **Render** | The engine manager picks **Remotion** (default) or the **Classic** canvas engine; both draw with the same renderer as the preview (SSIM 0.995). H.264/H.265, −14 LUFS mix, verified with ffprobe. |
+| **Thumbnail** | After every render: three 1280×720 designs from the most detailed stills of the video, in the project's colors and Arabic font. Mark a word with `*stars*` to color it; the chosen design is uploaded with the video (and replaces the one on YouTube if it is already published). |
+| **Series** | Write several topics, one per line, and each becomes a project with the same length, dialect, platform and approvals. They run one at a time in a single queue (so the LLM and the voice API are not hit all at once); a project that stops for your approval or fails lets the next topic start. The «السلاسل» panel shows the progress and can stop or resume a series. |
 
 **Templates:** `zoom` · `flow` · `cycle` · `timeline` · `chart` · `layers` · `cards` · `meter` · `body` · `photo` · `type`
 
@@ -250,6 +252,8 @@ data/        projects · assets · fonts · skills · logs        (git-ignored)
 | **التوقيت** | محاذاة LCS على مستوى الحروف فالكابشن بيفضل بإملاء السكريبت؛ Deepgram للملف المرفوع. تصدير **SRT / VTT**. |
 | **الستوري بورد** | JSON للمشاهد بيتصلّح تلقائيًا وبعدها مراجعة ذاتية؛ مشاهد الصور/الفيديو بتاخد أصلًا مرخّصًا من مكتبتك. |
 | **الرندر** | مدير المحركات بيختار **Remotion** (الافتراضي) أو **الكلاسيكي**؛ الاتنين بيرسموا بنفس رسّام المعاينة (SSIM 0.995). H.264/H.265، ميكس −14 LUFS، وفحص ffprobe قبل التسليم. |
+| **الصورة المصغّرة** | بعد كل رندر: 3 تصميمات 1280×720 من أوضح لقطات الفيديو، بألوان المشروع وخطه العربي. حط كلمة بين `*نجمتين*` عشان تتلوّن؛ التصميم المختار بيترفع مع الفيديو (ولو اتنشر بالفعل بيتغيّر على يوتيوب). |
+| **السلسلة** | اكتب كذا موضوع، موضوع في كل سطر، وكل واحد يبقى مشروع بنفس المدة واللهجة والمنصة والموافقات. بيتعملوا واحد ورا التاني في طابور واحد (عشان الـ LLM وخدمة الصوت ما يتضغطوش مرة واحدة)؛ ولو مشروع وقف مستني موافقتك أو فشل، الموضوع اللي بعده بيبدأ. لوحة «السلاسل» بتوريك التقدّم وتقدر توقف السلسلة أو تكمّلها. |
 
 **القوالب:** `zoom` · `flow` · `cycle` · `timeline` · `chart` · `layers` · `cards` · `meter` · `body` · `photo` · `type`
 

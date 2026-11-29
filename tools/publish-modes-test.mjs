@@ -46,9 +46,9 @@ async function finishRender(p, { expectJobs = null } = {}) {
   const before = J.listJobs({ projectId: p.id }).length;
   await P.approve(p.id, 'render');
   await until('pipeline settled', () => !P.publicProject(P.getProject(p.id)).running);
-  // the jobs are created after the file was probed (async): wait for them when some are expected
+  // the jobs are created after the thumbnails were made and the file probed (async): wait for them when some are expected
   const mode = P.publicProject(P.getProject(p.id)).publishing.mode;
-  if (expectJobs ?? mode !== 'manual') await until('publishing jobs', () => J.listJobs({ projectId: p.id }).length > before, 5000).catch(() => {});
+  if (expectJobs ?? mode !== 'manual') await until('publishing jobs', () => J.listJobs({ projectId: p.id }).length > before, 8000).catch(() => {});
   await sleep(50);
 }
 const jobsOf = (p) => J.listJobs({ projectId: p.id });
@@ -166,6 +166,12 @@ await test('mode setting: validated; the project exposes mode and targets', asyn
   await finishRender(p);
   assert.equal(jobsOf(p).length, 1, 'TikTok has no adapter yet: refused (logged), YouTube-like target still prepared');
   assert.equal(jobsOf(p)[0].status, 'awaiting_review');
+});
+
+await test('round 4: a mode change with invalid targets is refused as a whole (nothing saved)', async () => {
+  const p = project('خيارات مرفوضة', { publishMode: 'manual' });
+  assert.throws(() => P.setPublishing(p.id, { mode: 'auto', targets: ['../x'] }), (e) => e.status === 400);
+  assert.equal(P.publicProject(P.getProject(p.id)).publishing.mode, 'manual', 'the mode was not saved either');
 });
 
 await Q.shutdown();

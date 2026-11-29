@@ -349,5 +349,20 @@ test('editor model: an overlay without an id gets a real one (regex.test(undefin
   assert.equal(new Set(d.overlays.map((o) => o.id)).size, 3, 'duplicate ids are replaced'); assert.equal(d.overlays[0].id, 'dup12345');
 });
 
+test('thumbnail title: a *marked* word is highlighted, otherwise the last word; text is trimmed to 70 characters', async () => {
+  const { titleRuns, thumbText, candidateTimes, MAX_TEXT } = await import('../server/thumbnail.mjs');
+  assert.deepEqual(titleRuns('ليه *السما* زرقا؟'), [{ text: 'ليه ', hi: false }, { text: 'السما', hi: true }, { text: ' زرقا؟', hi: false }]);
+  assert.deepEqual(titleRuns('ليه السما زرقا؟'), [{ text: 'ليه السما ', hi: false }, { text: 'زرقا؟', hi: true }]);
+  assert.deepEqual(titleRuns('السما'), [{ text: 'السما', hi: true }], 'one word: it is the highlight');
+  assert.deepEqual(titleRuns(''), []);
+  assert.deepEqual(titleRuns('*السما'), [{ text: 'السما', hi: true }], 'a stray asterisk is not drawn');
+  assert.deepEqual(titleRuns('a ** b'), [{ text: 'a ', hi: false }, { text: 'b', hi: true }], 'an empty mark is not a highlight');
+  assert.equal(thumbText({ script: { title: '  ليه   السما  ' } }), 'ليه السما', 'spaces collapsed');
+  assert.equal(thumbText({ script: { title: 'x' }, thumbnails: { text: 'مخصص' } }), 'مخصص', 'the saved text wins over the title');
+  assert.equal(thumbText({ script: { title: 'x' } }, 'ا'.repeat(200)).length, MAX_TEXT);
+  const t = candidateTimes(20);
+  assert.equal(t.length, 8); assert.ok(t[0] > 2 && t.at(-1) < 18.1, 'away from the fade-in and the end card'); assert.ok(t.every((x, i) => !i || x > t[i - 1]));
+});
+
 for (const [name, fn] of queue) { await fn(); n++; console.log('✔', name); }
 console.log(`\n${n} unit tests passed`);

@@ -1,7 +1,7 @@
 // YouTube adapter for the publishing queue. OAuth and the Data API calls live in server/youtube.mjs.
 import fs from 'node:fs';
 import path from 'node:path';
-import { youtubeStatus, uploadVideo, videoMetadata } from '../../youtube.mjs';
+import { youtubeStatus, uploadVideo, videoMetadata, descriptionLimit } from '../../youtube.mjs';
 import { capabilitiesOf } from '../registry.mjs';
 
 const caps = () => capabilitiesOf('youtube');
@@ -26,7 +26,8 @@ export default {
     if (!String(m.title || '').trim()) errors.push('العنوان فاضي');
     if (String(m.title || '').length > L.titleMax) errors.push(`العنوان أطول من ${L.titleMax} حرف`);
     if (/[<>]/.test(m.title || '')) errors.push('YouTube مش بيقبل < أو > في العنوان');
-    if (Buffer.byteLength(String(m.description || '')) > L.descriptionMaxBytes) errors.push(`الوصف أطول من المسموح (${L.descriptionMaxBytes} بايت — الحرف العربي بياخد 2 بايت، يعني حوالي ${Math.floor(L.descriptionMaxBytes / 2)} حرف عربي)`);
+    const DMAX = descriptionLimit(); // the same limit the generated description is cut to
+    if (Buffer.byteLength(String(m.description || '')) > DMAX) errors.push(`الوصف أطول من المسموح (${DMAX} بايت — الحرف العربي بياخد 2 بايت، يعني حوالي ${Math.floor(DMAX / 2)} حرف عربي)`);
     if (/[<>]/.test(m.description || '')) errors.push('YouTube مش بيقبل < أو > في الوصف');
     if ((m.tags || []).join(',').length > L.tagsTotalMax) errors.push(`التاجات مع بعض أطول من ${L.tagsTotalMax} حرف`);
     if (!caps().privacy.includes(m.privacy)) errors.push('الخصوصية لازم تكون private أو unlisted أو public');
@@ -43,8 +44,18 @@ export default {
   },
   async upload(job, ctx) {
     const m = job.metadata;
-    const thumbnailFile = m.thumbnail && THUMB_RE.test(m.thumbnail) ? path.join(path.dirname(ctx.file), path.basename(m.thumbnail)) : null;
+    // an explicit thumbnail for this job, else the design chosen for the project when the upload starts
+    const chosen = typeof ctx.thumbnail === 'string' ? { file: ctx.thumbnail } : ctx.thumbnail || null; // { file, gen }
+    const pick = m.thumbnail || chosen?.file || '';
+    const thumbnailFile = pick && THUMB_RE.test(pick) ? path.join(path.dirname(ctx.file), path.basename(pick)) : null;
     const r = await uploadVideo(ctx.file, { ...m, thumbnailFile }, { privacy: m.privacy, signal: ctx.signal, onProgress: ctx.onProgress, session: ctx.session, log: ctx.log, channelId: job.accountId });
-    return { remoteId: r.videoId, url: r.url, privacy: r.privacy, warnings: r.warnings };
+    // the design's generation goes with the result, so a later regeneration is recognised even with the same file name
+    const thumbnail = r.thumbnail ? { ...r.thumbnail, ...(!m.thumbnail && chosen?.gen ? { gen: chosen.gen } : {}) } : null;
+    return { remoteId: r.videoId, url: r.url, privacy: r.privacy, warnings: r.warnings, thumbnail };
+  },
+  /** A saved upload session that already holds the video: the result to record instead of uploading again. */
+  finished(session) {
+    if (!session?.videoId) return null;
+    return { remoteId: session.videoId, url: `https://youtu.be/${session.videoId}`, privacy: session.privacy || null };
   },
 };

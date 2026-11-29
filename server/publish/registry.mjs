@@ -91,7 +91,8 @@ const adapters = new Map(); // platform → adapter
 const kind = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
 /**
  * Merges a local override into the built-in value. A field may only be replaced by a value of the same kind (a limit
- * that is null by default may become a number), so a bad override can never break a platform; it is logged and ignored.
+ * that is null by default may become a number; a number never becomes null), so a bad override can never break a
+ * platform; it is logged and ignored.
  */
 function merge(base, over, where = '') {
   if (over === undefined) return base;
@@ -101,7 +102,8 @@ function merge(base, over, where = '') {
     for (const [k, v] of Object.entries(over)) out[k] = merge(base[k], v, `${where}.${k}`);
     return out;
   }
-  if (base === undefined || kb === ko || (kb === 'null' && ['number', 'string'].includes(ko)) || (ko === 'null' && ['number', 'string'].includes(kb))) {
+  if (ko === 'number' && where.includes('.limits.') && !(over > 0)) { slog('warn', `publish/capabilities.json: ${where.slice(1)} ignored (a limit must be a positive number)`); return base; }
+  if (base === undefined || kb === ko || (kb === 'null' && ['number', 'string'].includes(ko))) { // a null default may get a value; a value never becomes null
     if (ko === 'array' && kb === 'array' && over.some((x) => kind(x) !== kind(base[0] ?? x))) { slog('warn', `publish/capabilities.json: ${where.slice(1)} ignored (wrong item type)`); return base; }
     return over;
   }

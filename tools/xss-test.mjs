@@ -40,6 +40,7 @@ child.stdout.resume();
 
 const planted = [];
 const proj = await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: PAY, autostart: false }) }); planted.push(['project', proj.status]);
+const sr = await api('/api/series', { method: 'POST', body: JSON.stringify({ name: PAY, topics: [PAY, PAY + ' 2'], autostart: false }) }); planted.push(['series', sr.status]);
 const img = path.join(TMP, 'p.jpg'); execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=size=200x200', '-frames:v', '1', img]);
 const up = await fetch(`${BASE}/api/assets`, { method: 'POST', body: fs.readFileSync(img), headers: { Origin: BASE, 'x-filename': encodeURIComponent(PAY + '.jpg'), 'x-folder': encodeURIComponent(PAY), 'x-tags': encodeURIComponent(PAY), 'x-license-name': encodeURIComponent(PAY), 'x-license-attribution': encodeURIComponent(PAY), 'x-license-notes': encodeURIComponent(PAY) } });
 planted.push(['asset', up.status]);
@@ -49,7 +50,7 @@ const ex = await api('/api/style/examples', { method: 'POST', body: JSON.stringi
 const st = await api('/api/settings', { method: 'PUT', body: JSON.stringify({ llm: { model: PAY }, elevenlabs: { voiceId: PAY }, pronunciation: PAY }) }); planted.push(['settings', st.status]);
 console.log('planted:', JSON.stringify(planted));
 for (const k of ['project', 'asset', 'skill', 'mcp']) assert.ok(planted.some(([x, s]) => x === k && s === 201), `${k} payload was not accepted — test would prove nothing`);
-for (const k of ['example', 'settings']) assert.ok(planted.some(([x, s]) => x === k && s >= 200 && s < 300), `${k} payload was not accepted — test would prove nothing`);
+for (const k of ['example', 'settings', 'series']) assert.ok(planted.some(([x, s]) => x === k && s >= 200 && s < 300), `${k} payload was not accepted — test would prove nothing`);
 assert.equal(fs.readdirSync(EXAMPLES).length, 1, 'the example was written to the temp examples folder');
 assert.equal(repoExamples(), repoBefore, 'nothing was written into references/examples');
 
@@ -90,5 +91,8 @@ try {
   });
 } finally { await browser.close(); }
 console.log(`\n${n} passed, ${failed} failed`);
+// stop the servers first: after a render they keep writing (its thumbnails), and a folder deleted under a
+// running server fails with ENOTEMPTY or comes back
+await Promise.all(procs.map((p) => (p.exitCode !== null || p.signalCode ? null : new Promise((r) => { const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, 10000); p.once('exit', () => { clearTimeout(t); r(); }); p.kill(); }))));
 fs.rmSync(TMP, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);

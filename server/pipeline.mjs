@@ -15,6 +15,8 @@ import { redact, log as slog } from './logger.mjs';
 import * as Q from './publish/queue.mjs';
 import { registerAdapter } from './publish/registry.mjs';
 import youtubeAdapter from './publish/adapters/youtube.mjs';
+import { setThumbnail } from './youtube.mjs';
+import { thumbText, titleRuns, cutStills, drawThumbnails, VARIANTS } from './thumbnail.mjs';
 import { effectiveEdit, cleanEdit, layoutFor } from './edit.mjs';
 import { facesFor, typographyFor } from './fonts.mjs';
 import { getAsset } from './assets.mjs';
@@ -41,7 +43,9 @@ export function bus(id) {
   return buses.get(id);
 }
 
+const deleted = new Set(); // ids deleted in this process: a late write (an upload finishing) must not recreate them
 function save(p) {
+  if (deleted.has(p.id)) return;
   p.updatedAt = new Date().toISOString();
   const { lastPreview, ...persist } = p;
   writeFileAtomic(path.join(projectDir(p.id), 'project.json'), JSON.stringify(persist, null, 1));
@@ -87,10 +91,10 @@ export function getProject(id) {
 export function listProjects() {
   return fs.readdirSync(PROJECTS_DIR).filter(validId).map(getProject).filter(Boolean)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .map((p) => ({ id: p.id, topic: p.topic, title: p.script?.title || '', seconds: p.seconds, createdAt: p.createdAt, statuses: Object.fromEntries(STAGES.map((s) => [s, p.stages[s].status])), running: running.has(p.id), chapters: p.chapters?.length || null }));
+    .map((p) => ({ id: p.id, topic: p.topic, title: p.script?.title || '', seconds: p.seconds, createdAt: p.createdAt, statuses: Object.fromEntries(STAGES.map((s) => [s, p.stages[s].status])), running: running.has(p.id), chapters: p.chapters?.length || null, series: p.series || null }));
 }
 
-export function createProject({ topic, seconds = 30, approvals = {}, voiceMode = 'tts', options = {} }) {
+export function createProject({ topic, seconds = 30, approvals = {}, voiceMode = 'tts', options = {}, series = null }) {
   topic = String(topic || '').trim().slice(0, 300);
   if (!topic) throw httpError(400, 'topic is required');
   seconds = seconds === 'auto' ? 'auto' : Number(seconds);
@@ -116,6 +120,8 @@ export function createProject({ topic, seconds = 30, approvals = {}, voiceMode =
     edit: PLATFORMS[options.platform] ? { export: { platform: options.platform, aspect: PLATFORMS[options.platform].aspect, resolution: PLATFORMS[options.platform].resolution, fps: PLATFORMS[options.platform].fps } }
       : ['9:16', '1:1', '16:9', '4:5'].includes(options.aspect) ? { export: { aspect: options.aspect } } : {},
     publish: { status: 'idle', log: [] },
+    // part of a series (server/series.mjs): which one and where in it
+    series: series && typeof series.id === 'string' ? { id: series.id, name: String(series.name || '').slice(0, 60), index: Number(series.index) || 0, total: Number(series.total) || 0 } : null,
   };
   fs.mkdirSync(projectDir(id), { recursive: true });
   cache.set(id, p);
@@ -127,9 +133,12 @@ export function createProject({ topic, seconds = 30, approvals = {}, voiceMode =
 export async function deleteProject(id) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
+  deleted.add(id); // from here on, nothing in flight can write the project back to disk
   await cancel(id);
   await Q.cancelProjectJobs(id);
   Q.J.removeJobsOfProject(id);
+  await thumbing.get(id)?.catch(() => {});
+  await thumbUploads.get(id)?.catch(() => {});
   cache.delete(id);
   fs.rmSync(projectDir(id), { recursive: true, force: true });
 }
@@ -174,7 +183,8 @@ function isChaptered(p) {
 }
 
 // ---- control -------------------------------------------------------------------
-export function runPipeline(id, { renderApproved = false } = {}) {
+const renderApproved = new Set(); // ids whose render was just approved: their next run applies the publishing mode
+export function runPipeline(id) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
   if (running.has(id)) return false;
@@ -186,6 +196,7 @@ export function runPipeline(id, { renderApproved = false } = {}) {
   const entry = { stage: null, controller: null };
   running.set(id, entry);
   const renderWasDone = p.stages.render.status === 'done';
+  const approvedRender = renderApproved.delete(id);
   entry.promise = (async () => {
     try {
       for (const stage of STAGES) {
@@ -227,11 +238,39 @@ export function runPipeline(id, { renderApproved = false } = {}) {
       running.delete(id);
       save(p);
     }
+    // a finished render gets its thumbnails before review/auto publishing picks one up; a cancel asked while they
+    // are made (the pipeline is no longer "running" then) still stops the automatic publish
+    const cancelsBefore = cancels.get(id) || 0;
+    if (p.stages.render.status === 'done' && !thumbsFresh(p) && !deleted.has(id)) await generateThumbnails(id).catch(() => {});
+    if ((cancels.get(id) || 0) !== cancelsBefore || deleted.has(id)) return;
     // the publishing mode decides what happens next (manual: nothing; review: jobs wait; auto: jobs are queued)
-    if (p.stages.render.status === 'done' && (renderApproved || !renderWasDone)) Q.onRenderComplete(id).catch((e) => slog('warn', 'publishing after render failed', { project: id, err: e.message }));
+    if (p.stages.render.status === 'done' && (approvedRender || !renderWasDone)) Promise.resolve().then(() => Q.onRenderComplete(id)).catch((e) => slog('warn', 'publishing after render failed', { project: id, err: e.message }));
   })();
   return true;
 }
+
+/**
+ * Every start the user asks for (run, approve, re-run). A project in a series goes through the series queue
+ * (server/series.mjs registers it with setStarter), so it never runs next to the series' current project.
+ */
+let starter = null;
+export function setStarter(fn) { starter = fn; }
+export function startPipeline(id) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  return starter && p.series ? starter(id) : runPipeline(id);
+}
+
+/**
+ * Starts the pipeline (if it is not running already) and resolves when that run has settled: stopped at a review,
+ * failed, cancelled or done (thumbnails included). Used by the series queue to run projects one after another.
+ */
+export function runAndWait(id) {
+  runPipeline(id);
+  return running.get(id)?.promise || Promise.resolve();
+}
+/** true while the project's pipeline runs */
+export const isRunning = (id) => running.has(id);
 
 /** Stops every running pipeline and publish and waits for them (used by the graceful shutdown). */
 export async function shutdown() {
@@ -242,8 +281,13 @@ export async function shutdown() {
   return ids.length + uploads;
 }
 
-/** Cancel = stop the pipeline; publishing jobs are cancelled separately (they have their own controls). */
+const cancels = new Map(); // id → how many cancels were asked (the automatic publish after a render checks it did not change)
+/** Cancel = stop the pipeline, the automatic publish it would start, and an upload under way. */
 export async function cancel(id) {
+  cancels.set(id, (cancels.get(id) || 0) + 1);
+  // an upload under way (or about to start) stops with the pipeline, as before the queue; scheduled jobs and jobs
+  // waiting for review stay (they are cancelled from the publish panel)
+  await Q.cancelProjectJobs(id, { statuses: ['uploading', 'recovering', 'ready'] });
   return stopRun(id);
 }
 
@@ -272,7 +316,8 @@ export async function approve(id, stage) {
   p.stages[stage].status = 'done';
   log(p, stage, '✔ approved');
   save(p);
-  runPipeline(id, { renderApproved: stage === 'render' });
+  if (stage === 'render') renderApproved.add(id); // the next run (direct or through a series queue) publishes like a fresh render
+  startPipeline(id);
 }
 
 export async function rerun(id, stage) {
@@ -285,7 +330,7 @@ export async function rerun(id, stage) {
   resetFrom(p, stage);
   log(p, stage, '↻ re-run requested');
   save(p);
-  runPipeline(id);
+  startPipeline(id);
 }
 
 export function setApprovals(id, approvals) {
@@ -499,6 +544,19 @@ Q.configure({
   emit: (id, ev) => bus(id).emit('event', ev),
   notify: (id, type, data) => { const p = getProject(id); if (p) notifyProject(p, type, data); },
   onProjectChange: (id) => { const p = cache.get(id); if (p) bus(id).emit('event', { type: 'state', data: publicProject(p) }); },
+  // an upload waits for a running thumbnail regeneration, then takes the design chosen at that moment
+  beforeUpload: async (job) => { await thumbing.get(job.projectId)?.catch(() => {}); },
+  thumbnailFor: (projectId) => { const opt = chosenThumbnail(getProject(projectId)); return opt ? { file: opt.file, gen: opt.gen || null } : null; },
+  // a design chosen (or regenerated) while the video was uploading reaches it now, unless the job set its own
+  // thumbnail or the user cancelled it (a cancel sends nothing more). The generation of the design is compared, not
+  // the file name (every run writes thumb-1..3.jpg); a regeneration still running is waited for, then re-checked.
+  onPublished: (job, { cancelled = false } = {}) => {
+    if (cancelled || job.platform !== 'youtube' || job.metadata?.thumbnail) return;
+    const p = getProject(job.projectId);
+    if (!p) return;
+    const opt = chosenThumbnail(p);
+    if (thumbing.has(p.id) || (opt && !sameDesign(job.thumbnail, opt))) queueThumbnail(p, [job], { onlyIfStale: true }).catch(() => {});
+  },
 });
 export const startPublishing = () => Q.init();
 
@@ -506,9 +564,11 @@ export const startPublishing = () => Q.init();
 export function publishProject(id, { privacy, platforms, channels, metadata, scheduledAt, allowDuplicate = false } = {}) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
-  // channels: YouTube channel ids to publish to (one job each); none = the default channel
+  // channels: YouTube channel ids to publish to (one job each); none = the project's saved YouTube targets, so a saved
+  // channel that is not linked waits for it ("awaiting account") instead of going to another channel
   const chans = Array.isArray(channels) ? channels.filter((c) => typeof c === 'string' && /^[\w-]{1,64}$/.test(c)).slice(0, 10) : [];
-  const targets = Array.isArray(platforms) && platforms.length ? platforms : chans.length ? chans.map((c) => `youtube:${c}`) : ['youtube'];
+  const saved = Q.projectPublishing(p).targets.filter((t) => t.platform === 'youtube').map((t) => (t.accountId ? `youtube:${t.accountId}` : 'youtube'));
+  const targets = Array.isArray(platforms) && platforms.length ? platforms : chans.length ? chans.map((c) => `youtube:${c}`) : saved.length ? saved : ['youtube'];
   const meta = { ...(metadata && typeof metadata === 'object' ? metadata : {}) };
   if (privacy) meta.youtube = { ...(meta.youtube || {}), privacy };
   const r = Q.createJobs({ projectId: id, targets, metadata: meta, scheduledAt, mode: 'manual', allowDuplicate: !!allowDuplicate, onInvalid: 'reject' });
@@ -552,9 +612,152 @@ export async function makeVariant(id, platform) {
   const { aspect, resolution, fps, platform: _old, ...keep } = p.edit?.export || {};
   await saveEdit(id, { edit: { export: { ...keep, platform: preset } } });
   log(p, 'render', `↻ نسخة لـ ${PLATFORMS[preset].name}: ${PLATFORMS[preset].aspect} · ${PLATFORMS[preset].resolution}p`);
-  runPipeline(id);
+  startPipeline(id); // a series project goes through the series queue, like the other re-runs
   return publicProject(getProject(id));
 }
+
+// ---- thumbnails ------------------------------------------------------------------
+const thumbing = new Map(); // id → promise of the running generation
+const thumbUploads = new Map(); // id → tail of the queued thumbnail uploads (a re-choice on a published video)
+/** thumbnails exist and were made from the current render */
+function thumbsFresh(p) {
+  const t = p.thumbnails;
+  return !!(t?.status === 'done' && t.options?.length && p.render?.at && t.renderAt === p.render.at
+    && t.options.every((o) => fs.existsSync(path.join(projectDir(p.id), o.file))));
+}
+/** What thumb.html draws: text runs, the project's palette and title font, the stills. */
+export function thumbData(p) {
+  const typo = typographyFor(p.edit);
+  const v = encodeURIComponent(p.thumbnails?.renderAt || p.render?.at || '');
+  return {
+    runs: titleRuns(thumbText(p)), seriesTag: getSettings().seriesTag || '',
+    colors: resolvePalette(), font: facesFor(typo.font), weight: typo.titleWeight || 700,
+    frames: [1, 2, 3].map((n) => `/api/projects/${encodeURIComponent(p.id)}/files/thumb-frame-${n}.jpg?v=${v}`),
+  };
+}
+/** Makes the three designs from the rendered video. A second call while one runs joins it. */
+export function generateThumbnails(id, { text } = {}) {
+  const p = getProject(id);
+  if (!p) return Promise.reject(httpError(404, 'project not found'));
+  const video = path.join(projectDir(id), 'video.mp4');
+  if (p.stages.render.status !== 'done' || !p.render || !fs.existsSync(video)) return Promise.reject(httpError(409, 'الصورة المصغّرة بتتعمل من الفيديو — استنى الرندر يخلص'));
+  // a job already running may belong to an earlier render or another text: let it finish, then make sure the
+  // designs match the current render (a plain second call for the same render just gets the finished designs)
+  if (thumbing.has(id)) {
+    return thumbing.get(id).catch(() => {}).then(() => {
+      const cur = getProject(id);
+      return cur && text === undefined && thumbsFresh(cur) ? cur.thumbnails : generateThumbnails(id, { text });
+    });
+  }
+  const job = (async () => {
+    await null; // the map entry below exists before anything here can fail and clean it up
+    let prev = {};
+    try {
+      prev = p.thumbnails || {};
+      p.thumbnails = { ...prev, text: thumbText(p, text), status: 'running', error: null };
+      save(p);
+      const renderAt = p.render.at || null;
+      await cutStills(video, projectDir(id), { duration: p.render.duration, width: p.render.width, height: p.render.height });
+      p.thumbnails.renderAt = renderAt; // thumbData() versions the still URLs with it
+      const stamp = Date.now();
+      const options = (await drawThumbnails(projectDir(id), (variant, i) => `http://127.0.0.1:${serverPort}/thumb.html?project=${encodeURIComponent(id)}&variant=${variant}&frame=${i + 1}&t=${stamp}`))
+        .map((o) => ({ ...o, gen: String(stamp) })); // same file names every run: the generation tells two runs apart
+      const chosen = Number.isInteger(prev.chosen) && prev.chosen < options.length ? prev.chosen : 0;
+      Object.assign(p.thumbnails, { status: 'done', options, chosen, renderAt, at: new Date().toISOString() });
+      log(p, 'render', `🖼 ${options.length} صور مصغّرة جاهزة (${options.map((o) => o.variant).join(' · ')})`);
+      save(p);
+      return p.thumbnails;
+    } catch (e) {
+      const msg = String(e.message || e).split('\n')[0].slice(0, 300); // Playwright appends the whole browser log
+      p.thumbnails = { ...(p.thumbnails || prev), status: 'error', error: msg };
+      try { log(p, 'render', `✖ الصورة المصغّرة: ${msg}`); save(p); } catch {}
+      throw e;
+    } finally { if (thumbing.get(id) === job) thumbing.delete(id); }
+  })();
+  thumbing.set(id, job);
+  return job;
+}
+/** A line in the log of a pre-queue publication (p.publish), shown on the project like before. */
+function plog(p, line) {
+  p.publish = p.publish || { status: 'idle', log: [] };
+  p.publish.log = p.publish.log || [];
+  const entry = `[${new Date().toISOString().slice(11, 19)}] ${redact(line)}`;
+  p.publish.log.push(entry); if (p.publish.log.length > 100) p.publish.log.splice(0, p.publish.log.length - 100);
+}
+/** An uploaded thumbnail result is this design: same file and, when both know it, the same generation. */
+const sameDesign = (up, opt) => !!up && !up.error && up.file === opt.file && (!up.gen || !opt.gen || up.gen === opt.gen);
+/** The chosen design's file name, or null (no finished designs). */
+export function chosenThumbnail(p) {
+  const t = p?.thumbnails, opt = t?.status === 'done' ? t.options?.[t.chosen ?? 0] : null;
+  return opt && fs.existsSync(path.join(projectDir(p.id), opt.file)) ? opt : null;
+}
+/** Thumbnails for the current render, made now if they are missing or stale (a problem is logged, never thrown). */
+export async function ensureThumbnails(id) {
+  const p = getProject(id);
+  if (!p || p.stages.render.status !== 'done' || thumbsFresh(p)) return;
+  await generateThumbnails(id).catch((e) => log(p, 'render', `⚠ الصورة المصغّرة ما اتعملتش: ${e.message}`));
+}
+/** Picks one of the designs; on videos already on YouTube the new choice replaces their thumbnail there too. */
+export async function chooseThumbnail(id, n) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  const k = Number(n);
+  if (p.thumbnails?.status !== 'done' || !Number.isInteger(k) || k < 0 || k >= (p.thumbnails.options?.length || 0)) throw httpError(400, 'اختيار صورة مش موجود');
+  p.thumbnails.chosen = k;
+  save(p);
+  // jobs still uploading pick the new choice up when they are published (onPublished above)
+  const published = Q.J.listJobs({ projectId: id, platform: 'youtube', status: 'published' }).filter((j) => j.remote?.id && !j.metadata?.thumbnail);
+  // a video published before the queue existed lives only in p.publish (default channel)
+  // (also next to newer jobs, unless one of them is that same video)
+  const legacy = p.publish?.videoId && !Q.J.listJobs({ projectId: id }).some((j) => j.remote?.id === p.publish.videoId) ? [{ legacy: true, remote: { id: p.publish.videoId }, accountId: null }] : [];
+  if (published.length || legacy.length) {
+    const errors = await queueThumbnail(p, [...published, ...legacy]);
+    if (errors.length) throw httpError(409, errors.join(' · '));
+  }
+  return publicProject(p);
+}
+/**
+ * One thumbnail update at a time per project, each reading the choice when it starts (the last choice is the one on
+ * YouTube), and each after any running regeneration (its designs are what gets uploaded). Resolves to the errors.
+ */
+function queueThumbnail(p, jobs, opts) {
+  const id = p.id;
+  const upload = (thumbUploads.get(id) || Promise.resolve()).then(() => thumbing.get(id)?.catch(() => {})).then(() => applyThumbnail(p, jobs, opts));
+  const tail = upload.catch(() => {});
+  thumbUploads.set(id, tail);
+  tail.then(() => { if (thumbUploads.get(id) === tail) thumbUploads.delete(id); });
+  return upload;
+}
+/** Sets the chosen design on each published video (each on its own channel); the result is kept on each job. */
+async function applyThumbnail(p, jobs, { signal, onlyIfStale = false } = {}) {
+  const t = p.thumbnails, opt = chosenThumbnail(p);
+  const errors = [];
+  for (const j0 of jobs) {
+    const j = j0.legacy ? j0 : Q.J.getJob(j0.id) || j0;
+    // a check queued after the upload: done already if the video got this very design meanwhile
+    if (onlyIfStale && (!opt || sameDesign(j.thumbnail, opt))) continue;
+    let result;
+    if (!opt) {
+      // no finished designs (a regeneration failed): say so instead of reporting a choice that never reached YouTube
+      result = { error: t?.status === 'error' ? `الصور المصغّرة فشلت: ${t.error || ''} — اعملها تاني واختار` : 'مفيش صورة مصغّرة جاهزة' };
+    } else {
+      try {
+        await setThumbnail(j.remote.id, path.join(projectDir(p.id), opt.file), { signal, channelId: j.accountId });
+        result = { file: opt.file, ...(opt.gen ? { gen: opt.gen } : {}), at: new Date().toISOString() };
+      } catch (e) { result = { error: e.message }; }
+    }
+    const line = result.error ? `⚠ الصورة المصغّرة ما اترفعتش: ${result.error}` : `🖼 الصورة المصغّرة اترفعت (${opt.variant})`;
+    if (j.legacy) { p.publish.thumbnail = result; plog(p, line); }
+    else {
+      try { Q.J.patchJob(Q.J.getJob(j.id) || j, { thumbnail: result }, 'thumbnail'); } catch (e) { result = { error: e.message }; }
+      Q.J.appendLog(Q.J.getJob(j.id) || j, line);
+    }
+    if (result.error) errors.push(`${j.accountName ? `«${j.accountName}»: ` : ''}${result.error}`);
+  }
+  if (!deleted.has(p.id)) save(p);
+  return errors;
+}
+
 
 /** Subtitle export follows the project's trim and digit style. */
 export function subtitleOptions(p) {

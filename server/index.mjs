@@ -14,6 +14,7 @@ import * as EM from './engines/manager.mjs';
 import { SCHEMA } from './scene-schema.mjs';
 import { BUNDLE_DIR as REMOTION_DIR } from './engines/remotion.mjs';
 import * as P from './pipeline.mjs';
+import * as SR from './series.mjs';
 import { estimateRender } from './render-estimate.mjs';
 import { log as slog, redact, logFile } from './logger.mjs';
 import * as AR from './arabic.mjs';
@@ -89,7 +90,7 @@ function sse(req, res, id) {
   req.on('close', () => { clearInterval(hb); P.bus(id).off('event', onEvent); });
 }
 
-const FILE_RE = /^(voice\.mp3|video\.mp4|contact\.jpg|mix\.m4a|upload\.(mp3|wav|m4a|aac|ogg|opus|flac|webm|mp4))$/;
+const FILE_RE = /^(voice\.mp3|video\.mp4|contact\.jpg|thumb-[1-3]\.jpg|thumb-frame-[1-3]\.jpg|mix\.m4a|upload\.(mp3|wav|m4a|aac|ogg|opus|flac|webm|mp4))$/;
 
 async function route(req, res) {
   const url = new URL(req.url, `http://${req.headers.host}`);
@@ -292,6 +293,14 @@ async function route(req, res) {
       throw P.httpError(404, 'unknown Arabic operation');
     }
     if (a === 'arabic' && id === 'ops' && m === 'GET') return json(res, 200, { ops: Object.fromEntries(Object.entries(AR.OPS).map(([k, v]) => [k, v.label])) });
+    // series: many topics → one project each, run one after another (server/series.mjs)
+    if (a === 'series') {
+      if (!id && m === 'GET') return json(res, 200, { series: SR.listSeries() });
+      if (!id && m === 'POST') return json(res, 201, SR.createSeries(await readJson(req)));
+      if (id && !b && m === 'GET') { const sr = SR.getSeries(id); return sr ? json(res, 200, sr) : json(res, 404, { error: 'series not found' }); }
+      if (id && b === 'run' && m === 'POST') return json(res, 200, SR.resumeSeries(id));
+      if (id && b === 'stop' && m === 'POST') return json(res, 200, await SR.stopSeries(id));
+    }
     if (a === 'projects') {
       if (!id) {
         if (m === 'GET') return json(res, 200, { projects: P.listProjects() });
@@ -306,10 +315,10 @@ async function route(req, res) {
       if (!p) return json(res, 404, { error: 'project not found' });
       if (!b) {
         if (m === 'GET') return json(res, 200, P.publicProject(p));
-        if (m === 'DELETE') { await P.deleteProject(id); return json(res, 200, { ok: true }); }
+        if (m === 'DELETE') { await P.deleteProject(id); SR.forgetProject(id); return json(res, 200, { ok: true }); }
       }
       if (b === 'events' && m === 'GET') return sse(req, res, id);
-      if (b === 'run' && m === 'POST') return json(res, 200, { started: P.runPipeline(id) });
+      if (b === 'run' && m === 'POST') return json(res, 200, { started: P.startPipeline(id) });
       if (b === 'estimate' && m === 'GET') return json(res, 200, { estimate: estimateRender(p) });
       if (b === 'cancel' && m === 'POST') return json(res, 200, { cancelled: await P.cancel(id) });
       if (b === 'approvals' && m === 'PUT') { P.setApprovals(id, await readJson(req)); return json(res, 200, P.publicProject(p)); }
@@ -323,16 +332,30 @@ async function route(req, res) {
       if (b === 'publish' && m === 'POST') {
         if (stage === 'cancel') { await P.cancelPublish(id); return json(res, 200, { ok: true }); }
         const body = await readJson(req);
+        await P.ensureThumbnails(id); // the chosen design goes up with the video
         await Q.probeProject(id);
         return json(res, 202, { started: true, ...P.publishProject(id, body) });
       }
       if (b === 'variant' && m === 'POST') return json(res, 202, await P.makeVariant(id, (await readJson(req)).platform));
       if (b === 'options' && m === 'PUT') {
         const body = await readJson(req);
-        if (typeof body.publish === 'boolean' && body.publishMode === undefined) P.setPublishOption(id, body.publish);
-        if (body.publishMode !== undefined || body.publishTargets !== undefined) P.setPublishing(id, { mode: body.publishMode, targets: body.publishTargets });
+        // one validated update: an explicit publishMode wins over the old publish switch, and a refused target saves nothing
+        const mode = body.publishMode !== undefined ? body.publishMode : typeof body.publish === 'boolean' ? (body.publish ? 'auto' : 'manual') : undefined;
+        if (mode !== undefined || body.publishTargets !== undefined) P.setPublishing(id, { mode, targets: body.publishTargets });
         return json(res, 200, P.publicProject(p));
       }
+      // thumbnails: what thumb.html draws, (re)generate with an optional text, pick one
+      if (b === 'thumb-data' && m === 'GET') return json(res, 200, P.thumbData(p));
+      if (b === 'thumbnails' && m === 'POST') {
+        const body = await readJson(req);
+        const text = typeof body.text === 'string' ? body.text : undefined;
+        let early = null;
+        P.generateThumbnails(id, { text }).catch((e) => { early = e; });
+        await new Promise((r) => setImmediate(r)); // "not rendered yet" rejects at once
+        if (early) throw early;
+        return json(res, 202, P.publicProject(p));
+      }
+      if (b === 'thumbnail' && m === 'PUT') return json(res, 200, await P.chooseThumbnail(id, (await readJson(req)).choice));
       if (b === 'render-data' && m === 'GET') return json(res, 200, P.renderData(p, { chapter: url.searchParams.get('chapter') || null }));
       if (b === 'edit' && m === 'PUT') return json(res, 200, await P.saveEdit(id, await readJson(req)));
       if (b === 'clips' && stage && action && m === 'GET') {
@@ -362,8 +385,10 @@ async function route(req, res) {
     if (parts[2] === 'start') { res.writeHead(302, { Location: startAuth(redirectUri), 'Cache-Control': 'no-store' }); return res.end(); }
     if (parts[2] === 'callback') {
       let ok = true, msg;
-      try { const ch = await finishAuth(Object.fromEntries(url.searchParams)); msg = `اتربطت قناة «${ch.title}» ✔`; Q.accountsChanged('youtube'); }
+      try { const ch = await finishAuth(Object.fromEntries(url.searchParams)); msg = `اتربطت قناة «${ch.title}» ✔`; }
       catch (e) { ok = false; msg = e.message; }
+      // the channel is linked either way; waking the jobs that wait for it is retried in the background if a write fails
+      if (ok) Q.wakeAccounts('youtube');
       const safe = String(msg).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       res.writeHead(ok ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(`<!DOCTYPE html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>YouTube</title>
@@ -420,6 +445,7 @@ async function gracefulShutdown(sig) {
   const force = setTimeout(() => { killAllChildren().finally(() => process.exit(1)); }, 8000); force.unref();
   server.close();
   server.closeAllConnections?.();
+  SR.shutdown(); // empty the series queue first, or it would start the next topic as each run is stopped
   try { const n = await P.shutdown(); if (n) slog('info', `stopped ${n} running job(s)`); } catch (e) { slog('error', 'shutdown error', { err: e }); }
   await killAllChildren();
   process.exit(0);

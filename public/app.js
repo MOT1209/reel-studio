@@ -1,7 +1,7 @@
 // Reel Studio — UI shell (vanilla JS modules, RTL Arabic). All LLM/user text is inserted escaped.
 import { $, esc, api, toast, diffHtml, act as actToast } from './ui.js';
 import { mountEditor } from './editor.js';
-import { mountGraph, STAGE_LABEL, forgetView, refreshServices } from './graph.js';
+import { mountGraph, STAGE_LABEL, VARIANT_LABEL, forgetView, refreshServices } from './graph.js';
 import { mountLibrary } from './views/library.js';
 import { mountFonts } from './views/fonts.js';
 import { mountVoice } from './views/voice.js';
@@ -54,6 +54,16 @@ $('#newForm').addEventListener('submit', async (e) => {
   const file = $('#voiceFile').files[0];
   if (voiceMode === 'upload' && !file) { $('#newErr').textContent = 'اختار ملف الصوت الأول.'; return; }
   const approvals = Object.fromEntries([...document.querySelectorAll('[data-appr]')].map((c) => [c.dataset.appr, c.checked ? 'wait' : 'auto']));
+  if (newMode() === 'series') {
+    try {
+      const sr = await api('/api/series', { method: 'POST', body: JSON.stringify({ name: $('#seriesName').value, topics: $('#topic').value, seconds: $('#seconds').value === 'auto' ? 'auto' : Number($('#seconds').value), approvals, options: { publish: !!$('#newPublish')?.checked, dialect: $('#dialect').value, research: $('#research').checked, platform: $('#newPlatform').value } }) });
+      $('#topic').value = ''; updateTopicCount();
+      toast(`اتعملت سلسلة «${sr.name}» من ${sr.projects.length} مواضيع — هتتعمل واحد ورا التاني`);
+      await loadProjects();
+      if (sr.projects[0]) openProject(sr.projects[0].id);
+    } catch (err) { $('#newErr').textContent = err.message; }
+    return;
+  }
   try {
     const p = await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: $('#topic').value, seconds: $('#seconds').value === 'auto' ? 'auto' : Number($('#seconds').value), approvals, voiceMode, autostart: voiceMode !== 'upload', options: { publish: !!$('#newPublish')?.checked, dialect: $('#dialect').value, research: $('#research').checked, platform: $('#newPlatform').value } }) });
     if (voiceMode === 'upload') {
@@ -72,9 +82,72 @@ async function loadProjects() {
   $('#projects').innerHTML = projects.length ? projects.map((p) => `
     <li data-id="${esc(p.id)}" class="${current?.id === p.id ? 'active' : ''}">
       <div class="t">${esc(p.title || p.topic)}</div>
-      <div class="m">${STAGES.map((s) => `<span class="pip ${esc(p.statuses[s])}" title="${STAGE_AR[s]}"></span>`).join('')} · ${p.seconds === 'auto' ? 'أوتو' : p.seconds >= 90 ? Math.round(p.seconds / 60) + ' دقيقة' : p.seconds + ' ث'}${p.chapters ? ` · ${p.chapters} فصل` : ''} · ${esc(p.createdAt.slice(0, 10))}</div>
+      <div class="m">${STAGES.map((s) => `<span class="pip ${esc(p.statuses[s])}" title="${STAGE_AR[s]}"></span>`).join('')} · ${p.seconds === 'auto' ? 'أوتو' : p.seconds >= 90 ? Math.round(p.seconds / 60) + ' دقيقة' : p.seconds + ' ث'}${p.chapters ? ` · ${p.chapters} فصل` : ''}${p.series ? ` · <span class="sbadge" title="${esc(p.series.name)}">سلسلة ${p.series.index}/${p.series.total}</span>` : ''} · ${esc(p.createdAt.slice(0, 10))}</div>
     </li>`).join('') : '<li class="hint">لسه مفيش مشاريع.</li>';
   document.querySelectorAll('#projects li[data-id]').forEach((li) => li.addEventListener('click', () => openProject(li.dataset.id)));
+  loadSeries().catch(() => {});
+}
+
+// ---------- series (many topics, one queue) ----------
+const newMode = () => document.querySelector('input[name=newMode]:checked')?.value || 'one';
+const SERIES_STATE = { done: 'خلص', running: 'شغال…', queued: 'في الطابور', review: 'مستني موافقتك', error: 'خطأ', idle: 'متوقف' };
+function updateTopicCount() {
+  const el = $('#topicCount');
+  if (newMode() !== 'series') { el.hidden = true; return; }
+  const n = new Set($('#topic').value.split('\n').map((x) => x.replace(/^\s*(?:[-*•·]|\d+[.)-])\s*/, '').trim()).filter(Boolean)).size;
+  el.hidden = false;
+  el.textContent = n ? `${n} موضوع — هيتعملوا واحد ورا التاني` : 'اكتب موضوع في كل سطر (من 2 لـ 30)';
+  $('#newSubmit').textContent = n ? `ابدأ السلسلة (${n}) ▶` : 'ابدأ السلسلة ▶';
+}
+function applyNewMode() {
+  const series = newMode() === 'series';
+  $('#seriesNameRow').hidden = !series;
+  $('#topicLabel').textContent = series ? 'المواضيع — موضوع في كل سطر' : 'الموضوع';
+  $('#topic').rows = series ? 7 : 2;
+  $('#topic').placeholder = series ? 'ليه بنتاوب؟\nليه البحر مالح؟\nليه السما زرقا؟' : 'مثلاً: ليه بنتاوب لما حد يتاوب؟';
+  // a series is voiced with TTS: an uploaded recording belongs to one topic
+  $('#voiceFieldset').hidden = series;
+  if (series) { const tts = document.querySelector('input[name=voiceMode][value=tts]'); if (tts) { tts.checked = true; $('#voiceFile').hidden = true; } }
+  if (!series) $('#newSubmit').textContent = 'ابدأ ▶';
+  updateTopicCount();
+}
+document.querySelectorAll('input[name=newMode]').forEach((r) => r.addEventListener('change', applyNewMode));
+$('#topic').addEventListener('input', updateTopicCount);
+
+let seriesPoll = null;
+const seriesOpen = new Map(); // series id → opened/closed by the user (kept across refreshes)
+async function loadSeries() {
+  const { series } = await api('/api/series');
+  // the refresh rebuilds the panel: remember which control had keyboard focus, to put it back
+  const ae = document.activeElement, list = $('#seriesList');
+  const focusSel = ae && list.contains(ae) ? (ae.dataset.seriesOpen ? `[data-series-open="${CSS.escape(ae.dataset.seriesOpen)}"]`
+    : ae.dataset.seriesRun ? `[data-series-run="${CSS.escape(ae.dataset.seriesRun)}"]` : ae.dataset.seriesStop ? `[data-series-stop="${CSS.escape(ae.dataset.seriesStop)}"]`
+      : ae.tagName === 'SUMMARY' ? `details[data-series="${CSS.escape(ae.parentElement.dataset.series)}"] > summary` : null) : null;
+  $('#seriesPanel').hidden = !series.length;
+  $('#seriesList').innerHTML = series.map((sr) => {
+    const c = sr.counts, pct = c.total ? Math.round((100 * c.done) / c.total) : 0;
+    const chips = [['running', c.running], ['queued', c.queued], ['review', c.review], ['error', c.error]].filter(([, k]) => k).map(([s, k]) => `<span class="schip ${s}">${SERIES_STATE[s]} ${k}</span>`).join('');
+    const btn = sr.active ? `<button type="button" class="small" data-series-stop="${esc(sr.id)}">■ إيقاف</button>`
+      : c.idle + c.error > 0 ? `<button type="button" class="small" data-series-run="${esc(sr.id)}" title="يكمّل المواضيع اللي ما خلصتش (اللي مستنية موافقتك بتفضل مستنياك)">▶ كمّل</button>` : '';
+    // open while it works or needs the user (approval, error), unless the user opened/closed it by hand
+    const open = seriesOpen.has(sr.id) ? seriesOpen.get(sr.id) : sr.active || c.review > 0 || c.error > 0;
+    return `<details class="series" data-series="${esc(sr.id)}" ${open ? 'open' : ''}><summary><b>${esc(sr.name)}</b> <span class="hint">${c.done}/${c.total} خلصوا${c.review ? ` · ${c.review} مستني موافقتك` : ''}</span></summary>
+      <div class="bar" aria-label="تقدّم السلسلة ${pct}%"><i style="width:${pct}%"></i></div>
+      <div class="schips">${chips}${btn}</div>
+      <ol class="slist">${sr.projects.map((x) => `<li><button type="button" class="slink${current?.id === x.id ? ' on' : ''}" data-series-open="${esc(x.id)}"><span dir="auto">${esc(x.title || x.topic)}</span><span class="sstate ${x.state}">${SERIES_STATE[x.state] || ''}</span></button></li>`).join('')}</ol>
+    </details>`;
+  }).join('');
+  // a click on the header is the user's choice ("toggle" also fires when a series is rendered open)
+  document.querySelectorAll('details[data-series] > summary').forEach((sm) => sm.addEventListener('click', () => seriesOpen.set(sm.parentElement.dataset.series, !sm.parentElement.open)));
+  document.querySelectorAll('[data-series-open]').forEach((b) => b.addEventListener('click', () => openProject(b.dataset.seriesOpen)));
+  document.querySelectorAll('[data-series-run]').forEach((b) => b.addEventListener('click', () => act(() => api(`/api/series/${b.dataset.seriesRun}/run`, { method: 'POST' })).then(loadProjects)));
+  document.querySelectorAll('[data-series-stop]').forEach((b) => b.addEventListener('click', () => act(() => api(`/api/series/${b.dataset.seriesStop}/stop`, { method: 'POST' })).then(loadProjects)));
+  // stop and resume swap places in the same series: a focused one passes the focus to the other
+  const sid = ae?.dataset?.seriesRun || ae?.dataset?.seriesStop;
+  if (focusSel) (list.querySelector(focusSel) || (sid ? list.querySelector(`details[data-series="${CSS.escape(sid)}"] :is([data-series-run], [data-series-stop])`) : null))?.focus();
+  // the open project's events refresh the list; a series working on other projects needs its own refresh
+  clearTimeout(seriesPoll);
+  if (series.some((sr) => sr.active)) seriesPoll = setTimeout(() => loadProjects().catch(() => {}), 4000);
 }
 
 // ---------- project view ----------
@@ -92,7 +165,16 @@ function openProject(id) {
     // don't wipe a field the user is typing in; re-render when they leave it
     const ae = document.activeElement;
     if (!first && ae && $('#stagePanel')?.contains(ae) && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && !['file', 'checkbox', 'radio'].includes(ae.type)) { // only text being typed
-      ae.addEventListener('blur', () => render(), { once: true });
+      ae.addEventListener('blur', (ev) => {
+        // leaving the field for a button in the panel: rebuild after that button's click (or when it is left), or
+        // the click would land on a button the rebuild already removed
+        const next = ev.relatedTarget;
+        if (next?.tagName === 'BUTTON' && $('#stagePanel')?.contains(next)) {
+          const later = () => setTimeout(() => render(), 0);
+          next.addEventListener('click', later, { once: true });
+          next.addEventListener('blur', later, { once: true });
+        } else render();
+      }, { once: true });
       loadProjects();
       return;
     }
@@ -166,7 +248,7 @@ function refreshGraph(p) {
   const focus = focusedIn(host);
   graph?.destroy();
   graph = mountGraph(host, p, { selected: selStage, onSelect: selectStage, onOpen: openStage, onApproval: setApproval, onPublishAuto: setPublishAuto,
-    onConnect: () => openSettings('youtube').catch((e) => toast(e.message, 'bad')) });
+    onConnect: () => openSettings('youtube').catch((e) => toast(e.message, 'bad')), onThumb: chooseThumb });
   patchRun(p); // the run button lives in the new canvas: create it before focus goes back to it
   if (focus) host.querySelector(focus)?.focus();
 }
@@ -221,6 +303,12 @@ async function canvasWrite(req) {
   const r = await act(req);
   if (r === undefined) graph?.resync();
   return r;
+}
+const thumbDraft = new Map(); // project id → thumbnail text typed but not sent yet
+/** pick a thumbnail design (canvas or render panel); on a published video it also replaces the one on YouTube */
+function chooseThumb(k) {
+  const pid = current.id;
+  return canvasWrite(() => api(`/api/projects/${pid}/thumbnail`, { method: 'PUT', body: JSON.stringify({ choice: k }) }));
 }
 function setPublishAuto(on) {
   const pid = current.id;
@@ -370,28 +458,55 @@ function renderStagePanel() {
         <h4>Contact sheet</h4><div class="preview"><img src="${file('contact.jpg')}" alt="contact sheet"></div>`;
     }
   }
-  if (s === 'render' && p.render) html += publishPanel(p);
+  if (s === 'render' && p.render) {
+    // thumbnails: made from the video after every render; the chosen one is uploaded with the video
+    const t = p.thumbnails || {}, tv = encodeURIComponent(t.at || '');
+    html += `<div class="thumbs" id="thumbSection"><h4>الصورة المصغّرة (يوتيوب)</h4>
+      <div class="row2"><input id="thumbText" maxlength="70" dir="auto" value="${esc((thumbDraft.get(p.id) ?? t.text ?? p.script?.title ?? '').slice(0, 70))}" aria-label="النص اللي على الصورة المصغّرة">
+        <button id="btnThumbs" ${t.status === 'running' ? 'disabled' : ''}>${t.status === 'running' ? 'بيتعمل…' : '↻ اعمل التصميمات'}</button></div>
+      <p class="hint">حط كلمة بين نجمتين (مثلاً: ليه *السما* زرقا؟) عشان تتلوّن؛ من غير نجوم آخر كلمة هي اللي بتتلوّن. المختارة بتترفع مع الفيديو، ولو الفيديو اتنشر بالفعل بتتغيّر على يوتيوب كمان.</p>
+      ${t.status === 'error' ? `<p class="err">${esc(t.error)}</p>` : ''}
+      ${t.status === 'done' ? `<div class="thumbgrid" role="group" aria-label="التصميمات">${t.options.map((o, i) => `<button type="button" class="thumbopt${i === (t.chosen ?? 0) ? ' on' : ''}" data-thumb="${i}" aria-pressed="${i === (t.chosen ?? 0)}">
+          <img src="${file(o.file).replace(/\?v=.*$/, '')}?v=${tv}" alt="${esc(VARIANT_LABEL[o.variant] || o.variant)}"><span>${esc(VARIANT_LABEL[o.variant] || o.variant)}${i === (t.chosen ?? 0) ? ' ✔' : ''}</span></button>`).join('')}</div>
+        <div class="tools"><a class="btnlink" href="${file(t.options[t.chosen ?? 0].file).replace(/\?v=.*$/, '')}?v=${tv}" download="${esc(p.id)}-thumbnail.jpg">⬇ تحميل المختارة</a></div>` : ''}
+      ${p.publish?.thumbnail?.error ? `<p class="err">${esc(p.publish.thumbnail.error)}</p>` : ''}</div>`;
+    html += publishPanel(p);
+  }
   if (p.script?.sources?.length && s === 'render') html += `<div class="sources"><h4>المصادر</h4>${p.script.sources.map((x) => `<div>${esc(x)}</div>`).join('')}</div>`;
   el.innerHTML = html;
   if (s === 'render' && !p.render && st.status !== 'running') loadEstimate(p.id);
   bindStageButtons();
+  // what the user typed survives a re-render (a state event while they type re-renders on blur) until it is sent
+  $('#thumbText')?.addEventListener('input', (e) => thumbDraft.set(p.id, e.target.value));
+  $('#btnThumbs')?.addEventListener('click', async () => {
+    const sent = $('#thumbText').value;
+    const r = await act(() => api(`/api/projects/${p.id}/thumbnails`, { method: 'POST', body: JSON.stringify({ text: sent }) }));
+    if (r !== undefined && thumbDraft.get(p.id) === sent) thumbDraft.delete(p.id); // keep what was typed after sending
+  });
+  document.querySelectorAll('[data-thumb]').forEach((b) => b.addEventListener('click', () => chooseThumb(Number(b.dataset.thumb))));
   if (s === 'render' && p.render) bindPublishPanel(p);
   document.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => { selStage = b.dataset.goto; userPicked = true; render(); }));
   document.querySelectorAll('[data-arop]').forEach((b) => b.addEventListener('click', async () => {
-    const op = b.dataset.arop, text = $('#edText').value, box = $('#arProposal');
+    const op = b.dataset.arop, text = $('#edText').value, first = $('#arProposal');
+    // the panel may be rebuilt while the request runs (a state event deferred until this click): write the result to
+    // the box on screen — but only in the same project and stage; a late result never shows up somewhere else
+    const box = () => (first.isConnected ? first : current?.id === p.id && selStage === 'script' ? $('#arProposal') : null);
     if (op === 'analyze') {
       const r = await act(() => api('/api/arabic/analyze', { method: 'POST', body: JSON.stringify({ text }) }));
-      if (r) box.innerHTML = `<p class="hint">اللهجة: <b>${esc(r.label)}</b> · ${r.words} كلمة · ${r.sentences.length} جملة · ${r.latinTerms} مصطلح إنجليزي</p>`;
+      const el = box();
+      if (r && el) el.innerHTML = `<p class="hint">اللهجة: <b>${esc(r.label)}</b> · ${r.words} كلمة · ${r.sentences.length} جملة · ${r.latinTerms} مصطلح إنجليزي</p>`;
       return;
     }
-    b.disabled = true; box.innerHTML = '<p class="hint">بيشتغل…</p>';
+    b.disabled = true; first.innerHTML = '<p class="hint">بيشتغل…</p>';
     const r = await act(() => api('/api/arabic/' + op, { method: 'POST', body: JSON.stringify({ text }) }));
     b.disabled = false;
-    if (!r) { box.innerHTML = ''; return; }
-    box.innerHTML = `<div class="proposal"><div class="diff" dir="auto">${diffHtml(r.diff)}</div>${r.warnings?.length ? `<p class="warn">${r.warnings.map(esc).join('<br>')}</p>` : ''}
+    const el = box();
+    if (!el) return;
+    if (!r) { el.innerHTML = ''; return; }
+    el.innerHTML = `<div class="proposal"><div class="diff" dir="auto">${diffHtml(r.diff)}</div>${r.warnings?.length ? `<p class="warn">${r.warnings.map(esc).join('<br>')}</p>` : ''}
       <div class="tools"><button class="primary" id="arApply">طبّق على السكريبت</button><button id="arDiscard">تجاهل</button><span class="hint">بعد التطبيق دوس «حفظ التعديل».</span></div></div>`;
-    $('#arApply').addEventListener('click', () => { $('#edText').value = r.text; box.innerHTML = ''; toast('اتطبق — راجع ودوس حفظ'); });
-    $('#arDiscard').addEventListener('click', () => { box.innerHTML = ''; });
+    el.querySelector('#arApply').addEventListener('click', () => { $('#edText').value = r.text; el.innerHTML = ''; toast('اتطبق — راجع ودوس حفظ'); });
+    el.querySelector('#arDiscard').addEventListener('click', () => { el.innerHTML = ''; });
   }));
   $('#saveScript')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/stages/script`, { method: 'PUT', body: JSON.stringify({ title: $('#edTitle').value, text: $('#edText').value, sources: $('#edSources').value.split('\n').map((x) => x.trim()).filter(Boolean) }) })));
   $('#saveTiming')?.addEventListener('click', () => act(() => api(`/api/projects/${p.id}/stages/timing`, { method: 'PUT', body: JSON.stringify({ words: p.words.map((w) => ({ start: Number($(`[data-w="${w.i}"]`).value) })) }) })));
@@ -600,8 +715,12 @@ function publishPanel(p) {
   const mode = p.publishing?.mode || (p.options?.publish ? 'auto' : 'manual');
   const active = jobs.filter((j) => ACTIVE_JOB.has(j.status));
   const lastCreated = jobs.length ? jobs[jobs.length - 1].createdAt : null;
-  // the cards: every job still in progress, else the jobs of the last publish (one per channel)
-  const cards = active.length ? active : jobs.filter((j) => j.createdAt.slice(0, 16) === (lastCreated || '').slice(0, 16));
+  // the cards: every job still in progress, else the jobs of the last publish (one per channel); plus every failed job
+  // that nothing newer replaced on the same account, so its retry button is always reachable
+  const lane = (j) => `${j.platform}|${j.accountId || ''}`;
+  const replaced = (j) => jobs.some((k) => k !== j && lane(k) === lane(j) && k.createdAt > j.createdAt && (k.status === 'published' || ACTIVE_JOB.has(k.status)));
+  const base = active.length ? active : jobs.filter((j) => j.createdAt.slice(0, 16) === (lastCreated || '').slice(0, 16));
+  const cards = [...base, ...jobs.filter((j) => j.status === 'failed' && !base.includes(j) && !replaced(j))];
   let h = '<div class="publish" id="publishPanel"><h4>النشر</h4>';
   h += `<label class="row2">طريقة النشر <select id="pubMode" aria-label="طريقة النشر">
     <option value="manual" ${mode === 'manual' ? 'selected' : ''}>يدوي — بتنشر بنفسك</option>
@@ -706,8 +825,12 @@ function bindPublishPanel(p) {
     const chans = y.channels || [];
     if (!chans.length) { box.innerHTML = 'مفيش قناة مربوطة — <button type="button" class="small" id="pubLinkCh">اربط قناة</button> (لو نشرت دلوقتي المهمة هتستنى لحد ما تربط)'; $('#pubLinkCh')?.addEventListener('click', () => openSettings('youtube').catch((e) => toast(e.message, 'bad'))); return; }
     const sel = projectChannels(p, chans);
+    // a channel saved on the project but not linked now: shown (and kept), so publishing waits for it instead of
+    // going to another channel
+    const unlinked = (p.publishing?.targets || []).filter((x) => x.platform === 'youtube' && x.accountId && !chans.some((c) => c.id === x.accountId)).map((x) => x.accountId);
     box.className = 'chlist';
-    box.innerHTML = chans.map((c) => `<label class="row"><input type="checkbox" value="${esc(c.id)}" ${sel.has(c.id) ? 'checked' : ''}> ${esc(c.title)}${c.default ? ' <span class="hint">(الافتراضية)</span>' : ''}</label>`).join('');
+    box.innerHTML = chans.map((c) => `<label class="row"><input type="checkbox" value="${esc(c.id)}" ${sel.has(c.id) ? 'checked' : ''}> ${esc(c.title)}${c.default ? ' <span class="hint">(الافتراضية)</span>' : ''}</label>`).join('')
+      + unlinked.map((id) => `<label class="row hint"><input type="checkbox" value="${esc(id)}" checked disabled data-unlinked="1"> <span dir="ltr">${esc(id)}</span> — مش مربوطة دلوقتي (النشر هيستنى لحد ما تربطها)</label>`).join('');
     box.querySelectorAll('input').forEach((cb) => cb.addEventListener('change', () => {
       const ids = [...box.querySelectorAll('input:checked')].map((x) => x.value);
       if (!ids.length) { cb.checked = true; toast('لازم قناة واحدة على الأقل', 'bad'); return; }
@@ -721,6 +844,7 @@ function bindPublishPanel(p) {
   if (!btn) return;
   // the panel is rebuilt on every project update (a channel ticked, a job moving on): keep what the user picked
   const draft = pubDraft[p.id] || (pubDraft[p.id] = {});
+  if (draft.busy) btn.disabled = true; // a request still pending: the rebuilt button stays disabled too
   for (const id of ['pubPrivacy', 'pubKids', 'pubWhen']) {
     const el = $('#' + id);
     if (draft[id] != null) el.value = draft[id];
@@ -736,8 +860,15 @@ function bindPublishPanel(p) {
     if (!kidsV) { toast('اختار جمهور الفيديو: موجّه للأطفال ولا لأ', 'bad'); $('#pubKids').focus(); return; }
     const channels = [...panel.querySelectorAll('#pubChannels input:checked')].map((x) => x.value);
     if (priv === 'public' && !confirm(`هيتنشر Public على ${channels.length > 1 ? `${channels.length} قنوات` : 'قناتك'}. متأكد؟`)) return;
-    delete draft.pubWhen;
-    act(() => api('/api/projects/' + p.id + '/publish', { method: 'POST', body: JSON.stringify({ privacy: priv, channels, metadata: { youtube: { madeForKids: kidsV } }, scheduledAt: when($('#pubWhen')), allowDuplicate: btn.dataset.again === '1' }) }));
+    if (draft.busy) return; // one request at a time (kept outside the button, which a rebuild replaces)
+    draft.busy = true; btn.disabled = true;
+    act(() => api('/api/projects/' + p.id + '/publish', { method: 'POST', body: JSON.stringify({ privacy: priv, channels, metadata: { youtube: { madeForKids: kidsV } }, scheduledAt: when($('#pubWhen')), allowDuplicate: btn.dataset.again === '1' }) }))
+      .then((r) => {
+        if (r !== undefined) delete draft.pubWhen; // the time is kept when the request failed (a retry must not publish now)
+        delete draft.busy;
+        const cur = $('#btnPublish'); // the button on screen now (the panel may have been rebuilt meanwhile)
+        if (cur && current?.id === p.id) cur.disabled = false;
+      });
   });
 }
 

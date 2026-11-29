@@ -15,10 +15,52 @@ const err = (status, message, extra = {}) => Object.assign(new Error(message), {
 
 let deps = {
   getProject: () => null, projectDir: () => '', emit: () => {}, notify: () => {}, onProjectChange: () => {},
+  beforeUpload: async () => {}, thumbnailFor: () => null, onPublished: () => {},
 };
 export function configure(d) { deps = { ...deps, ...d }; }
 
 const running = new Map(); // job id → { ctl, promise }
+const deferred = new Map(); // job id → time before which it is not started again (a write failed; memory only)
+const pendingWrites = new Map(); // job id → retry(job) → bool: a status write after the upload began failed (memory only)
+/**
+ * A status write that must happen, after the upload started (the job is still "uploading" on disk and nothing
+ * else would ever move it): try now, else keep it pending — the worker retries it and dispatches nothing for this job
+ * until it is saved. Returns true when it was saved now.
+ */
+function mustWrite(job, write) {
+  const attempt = () => {
+    try { write(); return true; }
+    catch (e) {
+      // not a storage error (the job was moved meanwhile, e.g. cancelled): nothing left to save
+      if (e.status !== 507) { slog('warn', 'publish status write dropped', { job: job.id, err: e.message }); return true; }
+      slog('error', 'publish status not saved — will retry', { job: job.id, err: e.message });
+      return false;
+    }
+  };
+  if (attempt()) return true;
+  pendingWrites.set(job.id, attempt); defer(job.id);
+  return false;
+}
+const defer = (id) => deferred.set(id, Date.now() + Math.max(1000, backoffBase() * 4));
+
+/** Records a finished upload ("published" and dropping the session are one write). false = the write failed. */
+function recordPublished(job, r, acct, { cancelled = false } = {}) {
+  try {
+    // a stop in between can never lose both the session (which knows the video id) and the result,
+    // so a resumed job never uploads the video twice
+    J.setStatus(job, 'published', { session: null, thumbnail: r.thumbnail || null, progress: 1, remote: { id: r.remoteId, url: r.url, privacy: r.privacy || null, at: new Date().toISOString() }, warnings: [...(job.warnings || []), ...(r.warnings || [])], note: 'published' });
+  } catch (e) {
+    if (e.status !== 507) throw e;
+    slog('error', 'publish result not saved', { job: job.id, err: e.message });
+    return false;
+  }
+  pendingWrites.delete(job.id); deferred.delete(job.id);
+  jlog(job, `✔ اتنشر: ${r.url}${r.privacy ? ` (${r.privacy})` : ''}`);
+  try { deps.onPublished(job, { cancelled }); } catch (e) { slog('warn', 'after-publish hook failed', { job: job.id, err: e.message }); }
+  for (const w of r.warnings || []) jlog(job, `⚠ ${w}`);
+  deps.notify(job.projectId, 'project.published', { platform: job.platform, job: job.id, videoId: r.remoteId, url: r.url, privacy: r.privacy || null, account: acct?.name || job.accountName || null });
+  return true;
+}
 let timer = null, started = false, stopping = false;
 
 const concurrency = () => Math.max(1, Math.min(4, Number(process.env.RS_PUBLISH_CONCURRENCY) || 2));
@@ -53,16 +95,34 @@ function jlog(job, line) {
 export function init() {
   if (started) return;
   started = true; stopping = false;
-  for (const j of J.allJobs()) {
-    if (j.status === 'uploading') {
-      J.setStatus(j, 'recovering', { note: 'interrupted (server restarted)', nextAttemptAt: new Date().toISOString() });
-      jlog(j, '↻ السيرفر اتقفل أثناء الرفع — هنكمّل من آخر جزء وصل');
+  let all;
+  try { all = J.allJobs(); }
+  catch (e) {
+    // the store cannot be read: publishing waits (nothing is replaced) and tries again
+    started = false;
+    const t = setTimeout(init, 10e3); t.unref?.();
+    return;
+  }
+  try {
+    // jobs already moved by an earlier (failed) attempt are recovering now and are skipped
+    for (const j of all) {
+      if (j.status === 'uploading') {
+        J.setStatus(j, 'recovering', { note: 'interrupted (server restarted)', nextAttemptAt: new Date().toISOString() });
+        jlog(j, '↻ السيرفر اتقفل أثناء الرفع — هنكمّل من آخر جزء وصل');
+      }
     }
+  } catch (e) {
+    // a recovery write failed (disk full…): nothing starts until every interrupted job is saved as recovering
+    slog('error', 'publishing recovery could not be saved — trying again', { err: e.message });
+    started = false;
+    const t = setTimeout(init, 10e3); t.unref?.();
+    return;
   }
   schedule(0);
 }
 export async function shutdown() {
   stopping = true;
+  deferred.clear(); pendingWrites.clear();
   clearTimeout(timer); timer = null;
   const all = [...running.values()];
   for (const r of all) r.ctl.abort('shutdown');
@@ -92,9 +152,17 @@ function tick() {
   const now = Date.now();
   const lanes = new Set([...running.keys()].map((id) => { const j = J.getJob(id); return j ? `${j.platform}|${j.accountId}` : ''; }));
   let next = Infinity;
+  for (const [id, until] of deferred) if (until <= now) deferred.delete(id); else next = Math.min(next, until - now);
+  for (const [id, retry] of pendingWrites) {
+    const j = J.getJob(id);
+    if (!j) { pendingWrites.delete(id); continue; }
+    if (deferred.has(id)) continue;
+    if (retry(j)) pendingWrites.delete(id);
+    else { defer(id); next = Math.min(next, deferred.get(id) - now); } // keep the timer alive until it is saved
+  }
   for (const j of J.listJobs()) {
     const due = dueAt(j);
-    if (due === null || running.has(j.id)) continue;
+    if (due === null || running.has(j.id) || deferred.has(j.id) || pendingWrites.has(j.id)) continue;
     if (due > now) { next = Math.min(next, due - now); continue; }
     const lane = `${j.platform}|${j.accountId}`;
     if (running.size >= concurrency() || lanes.has(lane)) { next = Math.min(next, 1000); continue; } // one upload per account at a time
@@ -106,7 +174,14 @@ function tick() {
 
 function start(job) {
   const ctl = new AbortController();
-  const promise = runJob(job, ctl).finally(() => { running.delete(job.id); schedule(0); });
+  const promise = runJob(job, ctl)
+    .catch((e) => {
+      // a status write failed before anything was sent (disk full, store unreadable): wait before trying this job
+      // again, without another write (that is what failed)
+      defer(job.id);
+      slog('error', 'publishing job could not start', { job: job.id, err: e.message });
+    })
+    .finally(() => { running.delete(job.id); schedule(0); });
   running.set(job.id, { ctl, promise });
 }
 
@@ -138,42 +213,49 @@ async function runJob(job, ctl) {
   J.setStatus(job, 'uploading', { attempts: job.attempts + 1, error: null, nextAttemptAt: null, note: resumed ? 'resume' : 'start' });
   jlog(job, `▶ ${resumed ? 'استكمال' : 'رفع'} على ${capabilitiesOf(job.platform)?.name || job.platform} «${acct.name || job.accountName || '?'}» — محاولة ${job.attempts}/${job.maxAttempts}`);
   try {
+    await deps.beforeUpload(job);
     const r = await adapter.upload(job, {
-      file, signal: ctl.signal,
+      file, signal: ctl.signal, thumbnail: deps.thumbnailFor(job.projectId),
       onProgress: (f) => J.setProgress(job, f),
       session: { get: () => J.sessionOf(job), set: (s) => J.setSession(job, s), clear: () => J.setSession(job, null) },
       log: (line) => jlog(job, line),
     });
     // "published" and dropping the upload session are one write: a stop in between can never lose both the session
     // (which knows the video id) and the result, so a resumed job never uploads the video twice
-    J.setStatus(job, 'published', { session: null, progress: 1, remote: { id: r.remoteId, url: r.url, privacy: r.privacy || null, at: new Date().toISOString() }, warnings: [...(job.warnings || []), ...(r.warnings || [])], note: 'published' });
-    jlog(job, `✔ اتنشر: ${r.url}${r.privacy ? ` (${r.privacy})` : ''}`);
-    for (const w of r.warnings || []) jlog(job, `⚠ ${w}`);
-    deps.notify(job.projectId, 'project.published', { platform: job.platform, job: job.id, videoId: r.remoteId, url: r.url, privacy: r.privacy || null, account: acct.name || job.accountName || null });
+    // a user cancel after the video exists: the job keeps the video, and nothing more is sent for it
+    const cancelled = ctl.signal.aborted && ctl.signal.reason === 'cancel';
+    if (!recordPublished(job, r, acct, { cancelled })) {
+      // the video exists but the result could not be saved: keep it in memory and try again later; the job never
+      // becomes failed (that would allow a fresh upload), and after a restart its session still holds the video id
+      pendingWrites.set(job.id, (j) => recordPublished(j, r, acct, { cancelled }));
+      defer(job.id);
+      jlog(job, '⚠ الفيديو اترفع بس مش قادر أحفظ النتيجة على الجهاز — هحاول تاني');
+    }
   } catch (e) {
     const reason = ctl.signal.aborted ? ctl.signal.reason : null;
+    // from here the job is "uploading" on disk: every way out goes through mustWrite, so a failed write is retried
+    // (a job stuck as "uploading" would never be picked up again)
     if (reason === 'cancel') {
-      if (job.session) J.setSession(job, null);
-      J.setStatus(job, 'cancelled', { note: 'cancelled by user' });
+      mustWrite(job, () => J.setStatus(job, 'cancelled', { session: null, note: 'cancelled by user' }));
       jlog(job, '■ النشر اتلغى');
       return;
     }
     if (reason === 'shutdown') {
-      J.setStatus(job, 'recovering', { note: 'shutdown', attempts: Math.max(0, job.attempts - 1), nextAttemptAt: new Date().toISOString() });
+      mustWrite(job, () => J.setStatus(job, 'recovering', { note: 'shutdown', attempts: Math.max(0, job.attempts - 1), nextAttemptAt: new Date().toISOString() }));
       jlog(job, '⏸ السيرفر بيقفل — الرفع هيكمل لما يشتغل تاني');
       return;
     }
     const msg = redact(e.message || String(e));
     const error = { code: e.code || 'upload_failed', message: msg, retryable: !!e.retryable, at: new Date().toISOString() };
     if (e.code === 'auth') {
-      J.setStatus(job, 'awaiting_account', { error, note: 'auth' });
+      mustWrite(job, () => J.setStatus(job, 'awaiting_account', { error, note: 'auth' }));
       jlog(job, `✖ ${msg}`);
     } else if (e.retryable && job.attempts < job.maxAttempts) {
       const wait = backoffDelay(job.attempts, e.retryAfterMs || 0);
-      J.setStatus(job, 'recovering', { error, nextAttemptAt: new Date(Date.now() + wait).toISOString(), note: error.code });
+      mustWrite(job, () => J.setStatus(job, 'recovering', { error, nextAttemptAt: new Date(Date.now() + wait).toISOString(), note: error.code }));
       jlog(job, `↻ ${msg} — محاولة تانية بعد ${Math.round(wait / 1000)} ث`);
     } else {
-      J.setStatus(job, 'failed', { error, note: error.code });
+      mustWrite(job, () => J.setStatus(job, 'failed', { error, note: error.code }));
       jlog(job, `✖ ${msg}`);
       deps.notify(job.projectId, 'project.publish.failed', { platform: job.platform, job: job.id, error: msg });
     }
@@ -272,6 +354,9 @@ export function createJobs({ projectId, targets, metadata = {}, scheduledAt = nu
   if (!MODES.includes(mode)) throw err(400, 'mode must be manual, review or auto');
   const out = { jobs: [], refused: [] };
   const seen = new Set();
+  // first every target is checked (nothing is written), then all the jobs are saved in one write: a request that is
+  // refused, or a write that fails, never leaves part of the batch in the queue
+  const drafts = [];
   for (const t of list) {
     const adapter = getAdapter(t.platform);
     const caps = capabilitiesOf(t.platform);
@@ -296,16 +381,21 @@ export function createJobs({ projectId, targets, metadata = {}, scheduledAt = nu
       error = { code: 'invalid_metadata', message: v.errors.join(' · '), retryable: false };
       if (onInvalid === 'fail') status = 'failed';
     }
-    const job = J.insertJob({
-      projectId, platform: t.platform, accountId, accountName: known?.name || null, mode, title: meta.title || '',
-      video: { file: media.file, size: media.size, renderStamp: media.renderStamp, duration: media.duration, width: media.width, height: media.height },
-      metadata: meta, scheduledAt: when, status, dedupeKey: key, duplicateOf: dup?.id || null, warnings: v.warnings,
+    drafts.push({
+      caps, warnings: v.warnings, fields: {
+        projectId, platform: t.platform, accountId, accountName: known?.name || null, mode, title: meta.title || '',
+        video: { file: media.file, size: media.size, renderStamp: media.renderStamp, duration: media.duration, width: media.width, height: media.height },
+        metadata: meta, scheduledAt: when, status, error, dedupeKey: key, duplicateOf: dup?.id || null, warnings: v.warnings,
+      },
     });
-    if (error) J.patchJob(job, { error });
-    jlog(job, status === 'awaiting_account' ? `⏸ مستني ربط حساب ${caps.name}` : status === 'awaiting_review' ? '⏸ مستني موافقتك قبل النشر' : status === 'scheduled' ? `🕒 متجدول ${when}` : status === 'failed' ? `✖ ${error.message}` : '• في الطابور');
-    for (const w of v.warnings) jlog(job, `⚠ ${w}`);
-    out.jobs.push(job);
   }
+  const made = J.insertJobs(drafts.map((d) => d.fields));
+  made.forEach((job, i) => {
+    const { caps, warnings } = drafts[i], status = job.status;
+    jlog(job, status === 'awaiting_account' ? `⏸ مستني ربط حساب ${caps.name}` : status === 'awaiting_review' ? '⏸ مستني موافقتك قبل النشر' : status === 'scheduled' ? `🕒 متجدول ${when}` : status === 'failed' ? `✖ ${job.error.message}` : '• في الطابور');
+    for (const w of warnings) jlog(job, `⚠ ${w}`);
+    out.jobs.push(job);
+  });
   schedule(0);
   return out;
 }
@@ -316,6 +406,7 @@ function need(id) {
   if (!j) throw err(404, 'publishing job not found');
   return j;
 }
+/** Where a job goes once it may run (works on a job or on a job-with-pending-edits). */
 function readyStatus(job) {
   if (!linkedAccount(job.platform, job.accountId)) return 'awaiting_account';
   return job.scheduledAt && Date.parse(job.scheduledAt) > Date.now() ? 'scheduled' : 'ready';
@@ -334,22 +425,43 @@ export async function cancelJob(id) {
   if (J.TERMINAL.has(j.status)) throw err(409, 'المهمة خلصت بالفعل');
   const r = running.get(id);
   if (r) { r.ctl.abort('cancel'); return r.promise.then(() => J.publicJob(j)); }
-  if (j.session) J.setSession(j, null);
-  J.setStatus(j, 'cancelled', { note: 'cancelled by user' });
+  // the video was uploaded and only saving the result is pending: record it now; a cancel must not drop it
+  const pending = pendingWrites.get(id);
+  if (pending) {
+    if (!pending(j)) throw err(409, 'الفيديو اترفع بالفعل والنتيجة لسه بتتحفظ على الجهاز — جرّب تاني بعد شوية');
+    pendingWrites.delete(id);
+    return J.publicJob(j);
+  }
+  // a video that already exists (its id is in the saved session, e.g. a stop during the steps after the upload) is
+  // kept as published: only the remaining steps are skipped
+  const saved = j.session ? J.sessionOf(j) : null;
+  const done = saved && getAdapter(j.platform)?.finished?.(saved);
+  if (done) {
+    const acct = linkedAccount(j.platform, j.accountId);
+    if (!recordPublished(j, { ...done, warnings: ['النشر اتلغى بعد ما الفيديو اترفع — الخطوات اللي بعد الرفع (قائمة التشغيل/الصورة المصغّرة) ما اتعملتش'] }, acct, { cancelled: true })) {
+      throw err(507, 'مش قادر أحفظ حالة النشر على الجهاز');
+    }
+    return J.publicJob(j);
+  }
+  J.setStatus(j, 'cancelled', { session: null, note: 'cancelled by user' });
   jlog(j, '■ النشر اتلغى');
-  return Promise.resolve(J.publicJob(j));
+  return J.publicJob(j);
 }
 
 export function retryJob(id) {
   const j = need(id);
   if (!['failed', 'recovering', 'awaiting_account'].includes(j.status)) throw err(409, 'ينفع تعيد المحاولة على مهمة فشلت بس');
   if (running.has(id)) throw err(409, 'المهمة شغالة بالفعل');
+  // the video may already exist (its last chunk was sent and could not be confirmed): only an explicit copy may upload it again
+  if (j.error?.code === 'unconfirmed') throw err(409, 'مش متأكدين إن الفيديو ده ما اتنشرش — بص على القناة، ولو مش موجود استخدم «انشر نسخة تانية»');
   // another job may have published (or be publishing) the same video on the same account since this one failed;
   // only a copy the user asked for explicitly ("publish another copy") may go anyway
   const dup = j.duplicateOf ? null : J.findDuplicate(j.dedupeKey, { except: j.id });
   if (dup) throw err(409, dup.status === 'published' ? 'الفيديو ده اتنشر بالفعل على نفس الحساب من مهمة تانية' : 'فيه مهمة تانية شغالة لنفس الفيديو على نفس الحساب', { duplicateOf: dup.id });
   const warnings = revalidate(j);
-  J.setStatus(j, readyStatus(j), { attempts: 0, error: null, nextAttemptAt: null, warnings, note: 'retry' });
+  const bound = bindAccount(j);
+  if (bound.dup) throw err(409, bound.dup.status === 'published' ? 'الفيديو ده اتنشر بالفعل على نفس الحساب من مهمة تانية' : 'فيه مهمة تانية شغالة لنفس الفيديو على نفس الحساب', { duplicateOf: bound.dup.id });
+  J.setStatus(j, readyStatus(j), { ...bound.patch, attempts: 0, error: null, nextAttemptAt: null, warnings, note: 'retry' });
   jlog(j, '↻ إعادة محاولة');
   schedule(0);
   return J.publicJob(j);
@@ -367,13 +479,38 @@ export function updateJob(id, { metadata, scheduledAt } = {}) {
   const v = validateJob(adapter, { ...j, ...patch }, mediaOf(project));
   if (v.errors.length) throw err(400, v.errors.join(' · '), { errors: v.errors });
   // a saved resumable session carries the metadata it was opened with: an edit must start a new upload to take effect
+  // a saved session carries the metadata it was opened with: an edit drops it in the same write, so the edit and
+  // a fresh upload always go together (a failed write keeps both the old metadata and the old session)
+  const saved = patch.metadata && j.session ? J.sessionOf(j) : null;
+  // a session whose video exists, or may exist (last chunk sent), cannot take new metadata: that would upload it again
+  if (saved && (saved.videoId || saved.finalizing)) throw err(409, 'الفيديو ده اترفع (أو ممكن يكون اترفع) — التعديل مش هيوصله. لو عايز نسخة بالبيانات الجديدة استخدم «انشر نسخة تانية»');
   const dropSession = !!(patch.metadata && j.session);
-  J.patchJob(j, { ...patch, warnings: v.warnings, error: j.error?.code === 'invalid_metadata' ? null : j.error });
-  if (dropSession) { J.setSession(j, null); jlog(j, '↻ البيانات اتغيرت — الرفع هيبدأ من الأول عشان التعديل يوصل'); }
-  if (['ready', 'scheduled'].includes(j.status)) J.setStatus(j, readyStatus(j), { note: 'edited' });
+  const edit = { ...patch, ...(dropSession ? { session: null } : {}), warnings: v.warnings, error: j.error?.code === 'invalid_metadata' ? null : j.error };
+  // a queued job's edit and its new queue status (a new time can move it between ready and scheduled) are one write
+  if (['ready', 'scheduled'].includes(j.status)) J.setStatus(j, readyStatus({ ...j, ...patch }), { ...edit, note: 'edited' });
+  else J.patchJob(j, edit);
+  if (dropSession) jlog(j, '↻ البيانات اتغيرت — الرفع هيبدأ من الأول عشان التعديل يوصل');
   jlog(j, '✎ البيانات اتعدلت');
   schedule(0);
   return J.publicJob(j);
+}
+
+/**
+ * A job created before any account was linked runs on the account linked now: its account and duplicate key are
+ * set in the same write that lets it run, so it uses that account's lane and its duplicate check.
+ * Returns { patch, dup, acct } (patch is empty when the job already has its account or none is linked).
+ */
+function bindAccount(j) {
+  const acct = linkedAccount(j.platform, j.accountId);
+  if (!acct || j.accountId) return { patch: {}, dup: null, acct };
+  const accountId = acct.id;
+  const dedupeKey = J.dedupeKey({ projectId: j.projectId, platform: j.platform, accountId, renderStamp: j.video?.renderStamp });
+  const dup = j.duplicateOf ? null : J.findDuplicate(dedupeKey, { except: j.id });
+  return { patch: { accountId, dedupeKey, accountName: acct.name || j.accountName }, dup, acct };
+}
+function cancelAsDuplicate(j, b, why) {
+  J.setStatus(j, 'cancelled', { ...b.patch, duplicateOf: b.dup.id, note: why });
+  jlog(j, `■ اتلغت: نفس الفيديو ${b.dup.status === 'published' ? 'اتنشر' : 'في الطابور'} بالفعل على «${b.acct?.name || ''}»`);
 }
 
 export function approveJob(id, edits = {}) {
@@ -386,8 +523,10 @@ export function approveJob(id, edits = {}) {
   if (edits.scheduledAt !== undefined) patch.scheduledAt = parseWhen(edits.scheduledAt);
   const v = validateJob(adapter, { ...j, ...patch }, mediaOf(project)); // nothing is changed if the edit is invalid
   if (v.errors.length) throw err(400, v.errors.join(' · '), { errors: v.errors });
-  Object.assign(j, patch);
-  J.setStatus(j, readyStatus(j), { warnings: v.warnings, error: null, note: 'approved' });
+  const bound = bindAccount(j);
+  if (bound.dup) { cancelAsDuplicate(j, bound, 'duplicate on approval'); return J.publicJob(j); }
+  // the edits, the account and the approval are one write: a failed write leaves the job exactly as it was
+  J.setStatus(j, readyStatus({ ...j, ...patch }), { ...patch, ...bound.patch, warnings: v.warnings, error: null, note: 'approved' });
   jlog(j, '✔ اتوافق على النشر');
   schedule(0);
   return J.publicJob(j);
@@ -413,19 +552,11 @@ export function duplicateJob(id) {
 export function accountsChanged(platform) {
   let n = 0;
   for (const j of J.listJobs({ platform, status: 'awaiting_account' })) {
-    const acct = linkedAccount(platform, j.accountId);
-    if (!acct) continue;
     // binding the account changes the duplicate key: a job for the same video on that account may exist already
-    const accountId = j.accountId || acct.id;
-    const key = J.dedupeKey({ projectId: j.projectId, platform, accountId, renderStamp: j.video?.renderStamp });
-    const dup = j.duplicateOf ? null : J.findDuplicate(key, { except: j.id });
-    if (dup) {
-      J.setStatus(j, 'cancelled', { accountId, dedupeKey: key, duplicateOf: dup.id, note: 'duplicate after account link' });
-      jlog(j, `■ اتلغت: نفس الفيديو ${dup.status === 'published' ? 'اتنشر' : 'في الطابور'} بالفعل على «${acct.name || ''}»`);
-      continue;
-    }
-    J.patchJob(j, { dedupeKey: key }, 'account');
-    J.setStatus(j, j.scheduledAt && Date.parse(j.scheduledAt) > Date.now() ? 'scheduled' : 'ready', { accountId: j.accountId || acct.id, accountName: acct.name || j.accountName, error: null, note: 'account linked' });
+    const bound = bindAccount(j), acct = bound.acct;
+    if (!acct) continue;
+    if (bound.dup) { cancelAsDuplicate(j, bound, 'duplicate after account link'); continue; }
+    J.setStatus(j, j.scheduledAt && Date.parse(j.scheduledAt) > Date.now() ? 'scheduled' : 'ready', { ...bound.patch, accountName: acct.name || j.accountName, error: null, note: 'account linked' });
     jlog(j, `✔ الحساب اتربط «${acct.name || ''}» — المهمة دخلت الطابور`);
     n++;
   }
@@ -433,8 +564,20 @@ export function accountsChanged(platform) {
   return n;
 }
 
-export function cancelProjectJobs(projectId) {
-  return Promise.all(J.listJobs({ projectId }).filter((j) => J.ACTIVE.has(j.status)).map((j) => cancelJob(j.id).catch(() => {})));
+/** accountsChanged that never throws: a failed write is retried in the background (the account is linked already). */
+export function wakeAccounts(platform) {
+  try { return accountsChanged(platform); }
+  catch (e) {
+    slog('error', 'waiting publishing jobs could not be updated — trying again', { platform, err: e.message });
+    const t = setTimeout(() => wakeAccounts(platform), 10e3); t.unref?.();
+    return 0;
+  }
+}
+
+/** Cancels a project's jobs: every active one, or only those in the given statuses. */
+export function cancelProjectJobs(projectId, { statuses = null } = {}) {
+  const want = statuses ? new Set(statuses) : J.ACTIVE;
+  return Promise.all(J.listJobs({ projectId }).filter((j) => want.has(j.status)).map((j) => cancelJob(j.id).catch(() => {})));
 }
 
 // ---- publishing modes ----------------------------------------------------------------
@@ -480,6 +623,7 @@ export function projectSummary(p) {
     jobStatus: cur.status, job: cur.id, platform: cur.platform, progress: cur.progress, error: cur.error?.message || null,
     videoId: lastDone?.remote?.id || null, url: lastDone?.remote?.url || null, privacy: lastDone?.remote?.privacy || null,
     channel: lastDone ? { id: lastDone.accountId, title: lastDone.accountName } : null, at: lastDone?.remote?.at || null,
+    thumbnail: lastDone?.thumbnail || null,
     log: cur.log, jobs: jobs.map(J.publicJob),
   };
 }
