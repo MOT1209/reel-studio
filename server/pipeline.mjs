@@ -516,6 +516,12 @@ Q.configure({
   // an upload waits for a running thumbnail regeneration, then takes the design chosen at that moment
   beforeUpload: async (job) => { await thumbing.get(job.projectId)?.catch(() => {}); },
   thumbnailFor: (projectId) => { const opt = chosenThumbnail(getProject(projectId)); return opt ? opt.file : null; },
+  // a design chosen while the video was uploading reaches it now (unless the job set its own thumbnail)
+  onPublished: (job) => {
+    if (job.platform !== 'youtube' || job.metadata?.thumbnail) return;
+    const p = getProject(job.projectId), opt = chosenThumbnail(p);
+    if (p && opt && job.thumbnail?.file !== opt.file) queueThumbnail(p, [job]).catch(() => {});
+  },
 });
 export const startPublishing = () => Q.init();
 
@@ -612,6 +618,13 @@ export function generateThumbnails(id, { text } = {}) {
   thumbing.set(id, job);
   return job;
 }
+/** A line in the log of a pre-queue publication (p.publish), shown on the project like before. */
+function plog(p, line) {
+  p.publish = p.publish || { status: 'idle', log: [] };
+  p.publish.log = p.publish.log || [];
+  const entry = `[${new Date().toISOString().slice(11, 19)}] ${redact(line)}`;
+  p.publish.log.push(entry); if (p.publish.log.length > 100) p.publish.log.splice(0, p.publish.log.length - 100);
+}
 /** The chosen design's file name, or null (no finished designs). */
 export function chosenThumbnail(p) {
   const t = p?.thumbnails, opt = t?.status === 'done' ? t.options?.[t.chosen ?? 0] : null;
@@ -631,9 +644,12 @@ export async function chooseThumbnail(id, n) {
   if (p.thumbnails?.status !== 'done' || !Number.isInteger(k) || k < 0 || k >= (p.thumbnails.options?.length || 0)) throw httpError(400, 'اختيار صورة مش موجود');
   p.thumbnails.chosen = k;
   save(p);
-  const published = Q.J.listJobs({ projectId: id, platform: 'youtube', status: 'published' }).filter((j) => j.remote?.id);
-  if (published.length) {
-    const errors = await queueThumbnail(p, published);
+  // jobs still uploading pick the new choice up when they are published (onPublished above)
+  const published = Q.J.listJobs({ projectId: id, platform: 'youtube', status: 'published' }).filter((j) => j.remote?.id && !j.metadata?.thumbnail);
+  // a video published before the queue existed lives only in p.publish (default channel)
+  const legacy = !Q.J.listJobs({ projectId: id }).length && p.publish?.videoId ? [{ legacy: true, remote: { id: p.publish.videoId }, accountId: null }] : [];
+  if (published.length || legacy.length) {
+    const errors = await queueThumbnail(p, [...published, ...legacy]);
     if (errors.length) throw httpError(409, errors.join(' · '));
   }
   return publicProject(p);
@@ -665,9 +681,13 @@ async function applyThumbnail(p, jobs, { signal } = {}) {
         result = { file: opt.file, at: new Date().toISOString() };
       } catch (e) { result = { error: e.message }; }
     }
-    try { Q.J.patchJob(Q.J.getJob(j.id) || j, { thumbnail: result }, 'thumbnail'); } catch (e) { result = { error: e.message }; }
+    const line = result.error ? `⚠ الصورة المصغّرة ما اترفعتش: ${result.error}` : `🖼 الصورة المصغّرة اترفعت (${opt.variant})`;
+    if (j.legacy) { p.publish.thumbnail = result; plog(p, line); }
+    else {
+      try { Q.J.patchJob(Q.J.getJob(j.id) || j, { thumbnail: result }, 'thumbnail'); } catch (e) { result = { error: e.message }; }
+      Q.J.appendLog(Q.J.getJob(j.id) || j, line);
+    }
     if (result.error) errors.push(`${j.accountName ? `«${j.accountName}»: ` : ''}${result.error}`);
-    Q.J.appendLog(Q.J.getJob(j.id) || j, result.error ? `⚠ الصورة المصغّرة ما اترفعتش: ${result.error}` : `🖼 الصورة المصغّرة اترفعت (${opt.variant})`);
   }
   if (!deleted.has(p.id)) save(p);
   return errors;

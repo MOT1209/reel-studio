@@ -14,7 +14,7 @@ const err = (status, message, extra = {}) => Object.assign(new Error(message), {
 
 let deps = {
   getProject: () => null, projectDir: () => '', emit: () => {}, notify: () => {}, onProjectChange: () => {},
-  beforeUpload: async () => {}, thumbnailFor: () => null,
+  beforeUpload: async () => {}, thumbnailFor: () => null, onPublished: () => {},
 };
 export function configure(d) { deps = { ...deps, ...d }; }
 
@@ -36,6 +36,7 @@ function recordPublished(job, r, acct) {
   }
   pendingPublished.delete(job.id); deferred.delete(job.id);
   jlog(job, `✔ اتنشر: ${r.url}${r.privacy ? ` (${r.privacy})` : ''}`);
+  try { deps.onPublished(job); } catch (e) { slog('warn', 'after-publish hook failed', { job: job.id, err: e.message }); }
   for (const w of r.warnings || []) jlog(job, `⚠ ${w}`);
   deps.notify(job.projectId, 'project.published', { platform: job.platform, job: job.id, videoId: r.remoteId, url: r.url, privacy: r.privacy || null, account: acct?.name || job.accountName || null });
   return true;

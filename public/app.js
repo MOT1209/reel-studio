@@ -742,8 +742,13 @@ function bindPublishPanel(p) {
     if (!kidsV) { toast('اختار جمهور الفيديو: موجّه للأطفال ولا لأ', 'bad'); $('#pubKids').focus(); return; }
     const channels = [...panel.querySelectorAll('#pubChannels input:checked')].map((x) => x.value);
     if (priv === 'public' && !confirm(`هيتنشر Public على ${channels.length > 1 ? `${channels.length} قنوات` : 'قناتك'}. متأكد؟`)) return;
-    delete draft.pubWhen;
-    act(() => api('/api/projects/' + p.id + '/publish', { method: 'POST', body: JSON.stringify({ privacy: priv, channels, metadata: { youtube: { madeForKids: kidsV } }, scheduledAt: when($('#pubWhen')), allowDuplicate: btn.dataset.again === '1' }) }));
+    if (btn.dataset.busy) return; // one request at a time: a double click must not queue two copies
+    btn.dataset.busy = '1'; btn.disabled = true;
+    act(() => api('/api/projects/' + p.id + '/publish', { method: 'POST', body: JSON.stringify({ privacy: priv, channels, metadata: { youtube: { madeForKids: kidsV } }, scheduledAt: when($('#pubWhen')), allowDuplicate: btn.dataset.again === '1' }) }))
+      .then((r) => {
+        if (r !== undefined) delete draft.pubWhen; // the time is kept when the request failed (a retry must not publish now)
+        delete btn.dataset.busy; btn.disabled = false;
+      });
   });
 }
 

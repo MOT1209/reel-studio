@@ -430,6 +430,9 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
   keep();
   const mark = (k) => { done2 = { ...done2, [k]: true }; keep(); };
   const warnings = [];
+  // the video exists now: a user cancel only skips the remaining extras (the job keeps the video it published);
+  // a shutdown still interrupts them, and the saved session finishes them after the restart
+  const cancelledAfterUpload = () => signal?.aborted && signal.reason === 'cancel';
   const chan = readStore().accounts[channelId || readStore().default];
   if (meta.playlistId && !done2.playlistDone && !canPlaylist(chan?.scope)) {
     warnings.push('الفيديو اتنشر بس ما اتضافش لقائمة التشغيل: القناة اتربطت من غير صلاحية قوائم التشغيل — اكتب Playlist ID في الإعدادات ← يوتيوب واربط القناة تاني');
@@ -444,17 +447,22 @@ export async function uploadVideo(file, meta, { privacy = meta?.privacy || 'priv
       const res = await fetch(`${URLS().api}/playlistItems?part=snippet`, { method: 'POST', signal, headers: authed({ 'Content-Type': 'application/json' }), body: JSON.stringify({ snippet: { playlistId: meta.playlistId, resourceId: { kind: 'youtube#video', videoId } } }) });
       if (!res.ok) warnings.push(`الفيديو اتنشر بس ما اتضافش لقائمة التشغيل: ${(await errorFrom(res, 'playlist')).message}`);
       else mark('playlistDone');
-    } catch (e) { if (!e.skip && !isAbort(e, signal)) warnings.push(`الفيديو اتنشر بس ما اتضافش لقائمة التشغيل: ${e.message}`); }
+    } catch (e) {
+      if (isAbort(e, signal) && !cancelledAfterUpload()) throw e;
+      if (!e.skip) warnings.push(isAbort(e, signal) ? 'الفيديو اتنشر — الإضافة لقائمة التشغيل اتلغت' : `الفيديو اتنشر بس ما اتضافش لقائمة التشغيل: ${e.message}`);
+    }
   }
   let thumbnail = null;
-  if (meta.thumbnailFile && !done2.thumbDone) {
+  if (meta.thumbnailFile && !done2.thumbDone && cancelledAfterUpload()) {
+    warnings.push('الفيديو اتنشر — رفع الصورة المصغّرة اتلغى');
+  } else if (meta.thumbnailFile && !done2.thumbDone) {
     try {
       await setThumbnail(videoId, meta.thumbnailFile, { signal, channelId });
       mark('thumbDone');
       thumbnail = { file: path.basename(meta.thumbnailFile), at: new Date().toISOString() };
     } catch (e) {
-      if (isAbort(e, signal)) throw e;
-      thumbnail = { error: e.message };
+      if (isAbort(e, signal) && !cancelledAfterUpload()) throw e; // a shutdown: the saved session finishes this step later
+      thumbnail = { error: isAbort(e, signal) ? 'اتلغى' : e.message };
       warnings.push(`الفيديو اتنشر بس الصورة المصغّرة ما اترفعتش: ${e.message}`);
     }
   } else if (meta.thumbnailFile) thumbnail = { file: path.basename(meta.thumbnailFile), at: new Date().toISOString() };

@@ -268,7 +268,7 @@ async function youtubeMock(req, res, url) {
     Object.assign(yt, o);
     return json(res, 200, { ok: true });
   }
-  if (p === '/yt/_reset' && req.method === 'POST') { Object.assign(yt, { failProbes: 0, probe401: 0, probeExpire: 0, probeRetryAfter: 0, refreshDelayMs: 0, refreshFailNext: null, failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, denyAll: false, revokeAfterChunks: 0, last: null, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [], revoked: [] }); yt.sessions.clear(); return json(res, 200, { ok: true }); }
+  if (p === '/yt/_reset' && req.method === 'POST') { Object.assign(yt, { thumbDelayMs: 0, failProbes: 0, probe401: 0, probeExpire: 0, probeRetryAfter: 0, refreshDelayMs: 0, refreshFailNext: null, failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, denyAll: false, revokeAfterChunks: 0, last: null, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [], revoked: [] }); yt.sessions.clear(); return json(res, 200, { ok: true }); }
   if (p === '/yt/_stats') return json(res, 200, { ...yt.stats, playlist: yt.playlist, thumbs: yt.thumbs, revoked: yt.revoked || [], open: [...yt.sessions.values()].filter((x) => !x.done).length });
   if (p === '/yt/auth' && req.method === 'GET') { // consent screen → immediate "Allow"
     const q = url.searchParams;
@@ -324,6 +324,7 @@ async function youtubeMock(req, res, url) {
   if (p === '/yt/upload/thumbnails/set' && req.method === 'POST') {
     if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
     const img = await readBody(req);
+    if (yt.thumbDelayMs) await new Promise((r) => setTimeout(r, yt.thumbDelayMs));
     // thumbFail / thumbForbidden: a channel without phone verification (YouTube answers 403 forbidden)
     if (yt.thumbFail || yt.thumbForbidden) return json(res, 403, { error: { message: 'The authenticated user doesnt have permissions to upload and set custom video thumbnails.', errors: [{ reason: 'forbidden' }] } });
     // a JPEG starts with FF D8, a PNG with 89 50 4E 47; YouTube refuses anything over 2 MB

@@ -474,6 +474,50 @@ await test('round 2: after a stop, a playlist insert that already happened is no
   assert.equal(x.playlist.length, 1);
 });
 
+const jpeg = (n) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(n, 7)]);
+function withDesigns(p) {
+  p.thumbnails = { status: 'done', chosen: 0, options: [{ file: 'thumb-1.jpg', variant: 'frame' }, { file: 'thumb-2.jpg', variant: 'bold' }], at: new Date().toISOString() };
+  fs.writeFileSync(path.join(P.projectDir(p.id), 'thumb-1.jpg'), jpeg(100));
+  fs.writeFileSync(path.join(P.projectDir(p.id), 'thumb-2.jpg'), jpeg(222));
+  return p;
+}
+
+await test('merge review: a design chosen while the video uploads is the one the video ends up with', async () => {
+  await reset(); await control({ chunkDelayMs: 60 });
+  const p = withDesigns(renderedProject('اختيار أثناء الرفع'));
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'] }).jobs[0];
+  await until('uploading', () => J.getJob(j.id).status === 'uploading');
+  await P.chooseThumbnail(p.id, 1); // nothing published yet: succeeds, nothing sent now
+  await control({ chunkDelayMs: 0 });
+  await until('published', () => J.getJob(j.id).status === 'published');
+  await until('thumbnail reconciled', async () => J.getJob(j.id).thumbnail?.file === 'thumb-2.jpg');
+  const t = (await stats()).thumbs.filter((x) => x.videoId === J.getJob(j.id).remote.id).at(-1);
+  assert.equal(t.bytes, 226, 'the second design is on the video');
+});
+
+await test('merge review: cancelling during the thumbnail step keeps the published video on the job', async () => {
+  await reset(); await control({ thumbDelayMs: 800 });
+  const p = withDesigns(renderedProject('إلغاء أثناء الصورة'));
+  const j = Q.createJobs({ projectId: p.id, targets: ['youtube'] }).jobs[0];
+  await until('video uploaded', async () => (await last())?.bytes === fs.statSync(video).size && J.getJob(j.id).progress === 1);
+  await sleep(100);
+  const r = await Q.cancelJob(j.id);
+  await control({ thumbDelayMs: 0 });
+  assert.equal(r.status, 'published', 'the video exists: the job says so');
+  assert.match(r.remote.id, /^mockVid/);
+  assert.equal((await stats()).sessions, 1);
+});
+
+await test('merge review: choosing a design updates a video published before the queue existed', async () => {
+  await reset();
+  const p = withDesigns(renderedProject('نشر قديم'));
+  p.publish = { status: 'done', videoId: 'mockVidLEGACY', url: 'https://youtu.be/mockVidLEGACY', log: [] };
+  await P.chooseThumbnail(p.id, 1);
+  const t = (await stats()).thumbs.at(-1);
+  assert.equal(t.videoId, 'mockVidLEGACY');
+  assert.equal(P.getProject(p.id).publish.thumbnail.file, 'thumb-2.jpg');
+});
+
 await test('secrets: session URLs and tokens never reach logs, job JSON or the API copy', async () => {
   const disk = fs.readFileSync(path.join(process.env.RS_DATA_DIR, 'publish', 'jobs.json'), 'utf8');
   const logs = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
