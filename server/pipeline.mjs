@@ -23,6 +23,7 @@ import { getAsset } from './assets.mjs';
 import { keptSegments, outDuration, sequenceToSegments } from './timeline.mjs';
 import { PLATFORMS, durationCheck } from './platforms.mjs';
 import { notifyProject } from './webhooks.mjs';
+import * as ST from './style/project.mjs';
 
 export const STAGES = ['script', 'voice', 'timing', 'storyboard', 'render'];
 const PROJECTS_DIR = path.join(DATA_DIR, 'projects');
@@ -112,6 +113,7 @@ export function createProject({ topic, seconds = 30, approvals = {}, voiceMode =
       dialect: ['msa', 'levantine', 'gulf'].includes(options.dialect) ? options.dialect : 'egyptian', research: options.research !== false,
       chapters: options.chapters === true ? true : options.chapters === false ? false : 'auto',
       chapterSeconds: Number.isFinite(chapterSeconds) && chapterSeconds >= 5 && chapterSeconds <= 600 ? chapterSeconds : null,
+      style: ST.cleanStyleOption(options.style), // channel style profile + intensity (server/style/), or null
     },
     chapters: null,
     research: null,
@@ -340,6 +342,35 @@ export function setApprovals(id, approvals) {
   save(p);
 }
 
+/**
+ * Sets, changes or removes a project's channel style ({ profileId|null, intensity }). With a storyboard: scene
+ * CONTENT is kept; only the style's transitions are drawn again (restyleScenes: false keeps them too) and the
+ * renderer's style fields are re-applied (values the user set by hand win). The render is reset.
+ */
+export async function setProjectStyle(id, body = {}) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  p.options.style = ST.cleanStyleOption(body);
+  if (p.storyboard) {
+    const { plan } = ST.planFor(p);
+    await stopForEdit(p, 'style change');
+    if (plan && body.restyleScenes !== false) {
+      if (p.chapters?.length) {
+        for (const ch of p.chapters) if (ch.storyboard) { ch.storyboard = ST.styleStoryboard(ch.storyboard, plan, `${p.id}:${ch.id}`); assertStoryboard(ch.storyboard, { words: ch.words }); }
+        assembleProject(p);
+      } else {
+        p.storyboard = ST.styleStoryboard(p.storyboard, plan, p.id);
+        assertStoryboard(p.storyboard, { words: p.words });
+      }
+    }
+    ST.applyToProject(p, plan);
+    resetFrom(p, 'render');
+    log(p, 'storyboard', plan ? `style → «${plan.profileName}» (${plan.intensity})` : 'style removed — back to the app defaults');
+  }
+  save(p);
+  return publicProject(p);
+}
+
 /** Manual edits. Editing a stage's output invalidates every later stage. */
 export async function editStage(id, stage, body) {
   const p = getProject(id);
@@ -514,13 +545,15 @@ export async function regenerateScene(id, k, { hint = '' } = {}) {
   try {
     const sc = scenes[k];
     const to = k + 1 < scenes.length ? scenes[k + 1].at : p.words.length;
-    const msgs = sceneMessages({ title: p.script?.title || p.topic, words: p.words.slice(sc.at, to), scene: sc, prev: scenes[k - 1], next: scenes[k + 1], hint: String(hint || '').slice(0, 300) });
+    const { plan } = ST.planFor(p);
+    const msgs = sceneMessages({ title: p.script?.title || p.topic, words: p.words.slice(sc.at, to), scene: sc, prev: scenes[k - 1], next: scenes[k + 1], hint: String(hint || '').slice(0, 300), style: ST.constraintsFor(plan, p.voice?.duration || 30) });
     const r = await chatStream(getSettings(), msgs, { temperature: 0.8, maxTokens: 900 });
     let raw = extractJson(r.text);
     if (Array.isArray(raw?.scenes)) raw = raw.scenes[0];
     if (!raw || typeof raw !== 'object') throw httpError(502, 'the model did not return a scene');
     // the scene keeps its place in time and the media the user picked for it
     const next = { ...raw, at: sc.at, image: raw.template === 'photo' || sc.bg === 'full' ? sc.image : null, bg: sc.bg, imageOffset: sc.imageOffset };
+    if (plan) { next.transition = sc.transition ?? null; next.titleAnim = sc.titleAnim ?? null; } // the style's entrance stays with the scene
     if (k === 0) next.type = 'intro';
     const rep = repairStoryboard({ ...p.storyboard, scenes: scenes.map((s, i) => (i === k ? next : s)) }, p.words, { forceTemplate: p.options.forceTemplate });
     assertStoryboard(rep.storyboard, { words: p.words });
@@ -786,7 +819,9 @@ export function renderData(p, { chapter = null } = {}) {
   return {
     id: p.id, title: S.script?.title || p.topic, seriesTag: getSettings().seriesTag, duration: outDuration(segments), start, end, full, segments, fps: E.export.fps,
     music: E.audio.music && getAsset(E.audio.music.asset) ? { src: `/api/assets/${E.audio.music.asset}/file`, volume: E.audio.music.volume, voiceVolume: E.audio.voiceVolume } : null,
-    theme: { name: getSettings().look.theme, colors: resolvePalette(), grid: getSettings().look.grid !== false },
+    // a channel style replaces the palette (its theme and colours, blended by its intensity) — see server/style/apply.mjs
+    theme: E.style?.palette ? { name: E.style.theme || getSettings().look.theme, colors: { ...resolvePalette(), ...E.style.palette }, grid: getSettings().look.grid !== false } : { name: getSettings().look.theme, colors: resolvePalette(), grid: getSettings().look.grid !== false },
+    style: E.style ? { motion: E.style.motion, transitionSec: E.style.transitionSec, panDir: E.style.panDir, profileId: E.style.profileId, intensity: E.style.intensity } : null,
     layout: L, typography: typo, transition: E.transition,
     platform: E.export.platform ? { id: E.export.platform, ...PLATFORMS[E.export.platform], check: durationCheck(E.export.platform, outDuration(segments)) } : null,
     words: S.words.map(({ i, text, line, start: st, end: en }) => ({ i, text, line, start: st, end: en })),

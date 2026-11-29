@@ -26,6 +26,7 @@ import * as SK from './skills.mjs';
 import * as MCP from './mcp.mjs';
 import { PLATFORMS } from './platforms.mjs';
 import * as Q from './publish/queue.mjs';
+import { styleRoute, initStyles, shutdownStyles } from './style/routes.mjs';
 import { capabilities as publishCapabilities, getAdapter as publishAdapter } from './publish/registry.mjs';
 
 const HOST = '127.0.0.1';
@@ -34,7 +35,7 @@ const UPLOAD_LIMIT = (() => { const v = Number(process.env.RS_MAX_UPLOAD_MB); re
 const PORT = Number(process.env.RS_PORT || process.env.PORT || 4301);
 P.setServerPort(PORT);
 const PUBLIC = path.join(ROOT, 'public');
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ico': 'image/x-icon', '.webp': 'image/webp', '.gif': 'image/gif', '.mov': 'video/quicktime', '.webm': 'video/webm', '.ogg': 'audio/ogg', '.flac': 'audio/flac', '.vtt': 'text/vtt; charset=utf-8', '.srt': 'application/x-subrip; charset=utf-8' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ico': 'image/x-icon', '.webp': 'image/webp', '.gif': 'image/gif', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo', '.ogg': 'audio/ogg', '.flac': 'audio/flac', '.vtt': 'text/vtt; charset=utf-8', '.srt': 'application/x-subrip; charset=utf-8' };
 const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
 
 const json = (res, status, body) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); };
@@ -115,6 +116,8 @@ async function route(req, res) {
     if (a === 'settings' && id === 'secrets' && b && m === 'DELETE') return json(res, 200, { ...deleteSecret(b), settings: getPublicSettings() });
     // rendering engines: availability (?fresh=1 re-checks), the selected default, and the render jobs of this session
     if (a === 'scene-schema' && m === 'GET') return json(res, 200, SCHEMA);
+    // channel style learning: references, analysis, profiles (server/style/)
+    if (a === 'styles') return await styleRoute({ req, res, url, parts, m, json, readJson, sendFile, safeDecode });
     if (a === 'projects' && id && b === 'scenes' && stage !== undefined && action === 'regenerate' && m === 'POST') {
       const body = await readJson(req);
       return json(res, 200, await P.regenerateScene(id, stage, { hint: body?.hint }));
@@ -315,6 +318,8 @@ async function route(req, res) {
       if (b === 'estimate' && m === 'GET') return json(res, 200, { estimate: estimateRender(p) });
       if (b === 'cancel' && m === 'POST') return json(res, 200, { cancelled: await P.cancel(id) });
       if (b === 'approvals' && m === 'PUT') { P.setApprovals(id, await readJson(req)); return json(res, 200, P.publicProject(p)); }
+      if (b === 'style' && m === 'PUT') return json(res, 200, await P.setProjectStyle(id, await readJson(req)));
+      if (b === 'style' && stage === 'report' && m === 'GET') return json(res, 200, await P.styleReport(id, { rendered: url.searchParams.get('rendered') !== '0' }));
       if (b === 'voice-mode' && m === 'PUT') { await P.setVoiceMode(id, (await readJson(req)).mode); return json(res, 200, P.publicProject(p)); }
       if (b === 'upload' && m === 'POST') {
         const name = safeDecode(String(req.headers['x-filename'] || '')); // before anything reaches disk: a bad name leaves no temp file
@@ -422,7 +427,7 @@ const server = http.createServer(async (req, res) => {
   catch (e) {
     if (!res.headersSent) {
       if (e.status === 413) { res.setHeader('Connection', 'close'); res.on('finish', () => req.destroy()); } // answer first, then drop the oversized upload
-      json(res, e.status || 500, { error: redact(e.message), ...(Array.isArray(e.errors) ? { errors: e.errors.map(redact) } : {}), ...(Array.isArray(e.refused) ? { refused: e.refused } : {}) });
+      json(res, e.status || 500, { error: redact(e.message), ...(Array.isArray(e.errors) ? { errors: e.errors.map(redact) } : {}), ...(Array.isArray(e.refused) ? { refused: e.refused } : {}), ...(Array.isArray(e.pending) ? { pending: e.pending.map(redact) } : {}) });
     }
     else res.end();
     if (!e.status) slog('error', 'request failed', { method: req.method, path: req.url.split('?')[0], err: e, stack: e.stack?.split('\n').slice(0, 4).join(' | ') });
@@ -436,6 +441,7 @@ async function gracefulShutdown(sig) {
   const force = setTimeout(() => { killAllChildren().finally(() => process.exit(1)); }, 8000); force.unref();
   server.close();
   server.closeAllConnections?.();
+  await shutdownStyles().catch(() => {}); // stop reference analyses (their ffmpeg is killed with the other children)
   SR.shutdown(); // empty the series queue first, or it would start the next topic as each run is stopped
   try { const n = await P.shutdown(); if (n) slog('info', `stopped ${n} running job(s)`); } catch (e) { slog('error', 'shutdown error', { err: e }); }
   await killAllChildren();
@@ -448,6 +454,9 @@ const MAX_ENV = EM.parseLimit(process.env.RS_MAX_RENDERS);
 if (MAX_ENV.note) slog('warn', MAX_ENV.note);
 function applyMaxJobs() { EM.setMaxJobs(MAX_ENV.n ?? getSettings().render.maxJobs); }
 applyMaxJobs();
+// before the first request: analyses that were running at the last shutdown are marked interrupted
+const interruptedRefs = initStyles();
+if (interruptedRefs) slog('warn', `${interruptedRefs} reference analysis(es) were interrupted by the last shutdown`);
 server.listen(PORT, HOST, async () => {
   P.startPublishing(); // resumes uploads interrupted by the last shutdown, starts scheduled jobs
   const ff = await checkFfmpeg();

@@ -24,9 +24,10 @@ export const MAX_SCENES = 30;
 /** How many scenes a duration should get: one per ~3.2 s, never fewer than 2, never more than MAX_SCENES. */
 export const sceneTarget = (duration) => Math.max(2, Math.min(MAX_SCENES, Math.round((Number(duration) || 0) / 3.2)));
 
-export function storyboardMessages({ title, words, duration, forceTemplate }) {
+/** style: { target, text } from server/style/apply.mjs styleConstraints() — structured channel-style constraints. */
+export function storyboardMessages({ title, words, duration, forceTemplate, style = null }) {
   const wordList = words.map((w) => `${w.i}:${w.text}@${w.start.toFixed(2)}`).join(' ');
-  const target = sceneTarget(duration);
+  const target = style?.target ?? sceneTarget(duration);
   return [
     { role: 'system', content: `[[TASK:STORYBOARD]]
 You are the motion designer of a faceless science-explainer reel (dark technical illustrations, one illustration card per scene).
@@ -55,20 +56,20 @@ Rules:
 - Never use the same template three scenes in a row. Vary templates.
 - Icons are simple, concrete English nouns (heart, sun, cell, virus, water, clock, brain). One or two words.
 - Labels are Egyptian Arabic and short; keep English science terms in English (DNA, oxygen).
-- accents: 2–6 key words. tones: accent (main term), blue (secondary term), success (good/positive), warning (danger only), underline (the key number or the answer).${forceTemplate ? `\n- TEST MODE: use template "${forceTemplate}" for every scene.` : ''}` },
+- accents: 2–6 key words. tones: accent (main term), blue (secondary term), success (good/positive), warning (danger only), underline (the key number or the answer).${forceTemplate ? `\n- TEST MODE: use template "${forceTemplate}" for every scene.` : ''}${style ? `\n\n${style.text}` : ''}` },
     { role: 'user', content: `TITLE: ${title}\nDURATION: ${duration.toFixed(2)}s\nWORDS (index:word@startSeconds):\n${wordList}` },
   ];
 }
 
 /** Regenerates ONE scene: the words it covers, its neighbours for context, an optional user hint. */
-export function sceneMessages({ title, words, scene, prev, next, hint }) {
+export function sceneMessages({ title, words, scene, prev, next, hint, style = null }) {
   const wordList = words.map((w) => `${w.i}:${w.text}@${w.start.toFixed(2)}`).join(' ');
   return [
     { role: 'system', content: `[[TASK:SCENE]]
 You redesign ONE scene of a science-explainer reel storyboard. Return ONLY one JSON object (no prose, no code fences):
 {"type":..., "template":..., "title":"<short Arabic headline ≤ 4 words>", "query":"<English stock keywords>", "items":[{"label":"<Arabic ≤ 3 words>","icon":"<simple English noun>","value":<number|null>,"at":<wordIndex|null>}], "organ":"<body only>", "value":<meter only>, "max":<meter only>, "unit":"<meter/chart>", "transition":"push|fade|zoom|slide|wipe|rise|none", "titleAnim":"rise|fade|pop|words|none"}
 Templates: body, zoom, flow, cycle, timeline, chart, layers, cards, meter, photo, type (same rules as the full storyboard: item counts per template, chart needs numbers, meter needs value).
-Pick a DIFFERENT angle than the current scene unless the hint says otherwise. Item "at" values must be word indices from the list below.` },
+Pick a DIFFERENT angle than the current scene unless the hint says otherwise. Item "at" values must be word indices from the list below.${style ? `\n\n${style.text.replace(/\nSTYLE MIX:.*$/, '')}` : ''}` },
     { role: 'user', content: `TITLE: ${title}
 PREVIOUS SCENE: ${prev ? JSON.stringify({ type: prev.type, template: prev.template, title: prev.title }) : 'none'}
 CURRENT SCENE: ${JSON.stringify({ type: scene.type, template: scene.template, title: scene.title, items: scene.items })}
@@ -78,7 +79,7 @@ ${wordList}` },
   ];
 }
 
-export function reviewMessages({ title, words, duration, storyboard, notes }) {
+export function reviewMessages({ title, words, duration, storyboard, notes, style = null }) {
   const wordList = words.map((w) => `${w.i}:${w.text}@${w.start.toFixed(2)}`).join(' ');
   return [
     { role: 'system', content: `[[TASK:REVIEW]]
@@ -90,7 +91,7 @@ Checklist:
 - Scenes longer than ~6 s should be split; scenes shorter than ${MIN_SCENE_SEC}s merged.
 - No template three times in a row. First scene: intro at 0.
 - 2–6 accents on the key terms; warning tone only for danger.
-Keep everything that is already good.` },
+Keep everything that is already good.${style ? `\n\nThe storyboard must keep following this channel style (scene count and template mix):\n${style.text}` : ''}` },
     { role: 'user', content: `TITLE: ${title}\nDURATION: ${duration.toFixed(2)}s\nWORDS:\n${wordList}\n\nNOTES FROM VALIDATOR:\n${notes.length ? notes.map((n) => '- ' + n).join('\n') : '- none'}\n\nCURRENT STORYBOARD:\n${JSON.stringify(storyboard)}` },
   ];
 }

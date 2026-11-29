@@ -46,7 +46,9 @@
     "test:arabic-video": "node tools/arabic-video-test.mjs",
     "test:a11y": "node tools/a11y-test.mjs",
     "test:perf": "node tools/perf-test.mjs",
-    "test:lowmem": "node tools/lowmem-test.mjs"
+    "test:lowmem": "node tools/lowmem-test.mjs",
+    "test:style": "node tools/style-test.mjs",
+    "test:style-storyboard": "node tools/style-storyboard-test.mjs"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.546",

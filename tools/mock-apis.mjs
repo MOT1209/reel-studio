@@ -54,18 +54,32 @@ const ITEMS = {
   layers: () => ({ items: [{ label: 'الغلاف الجوي', icon: 'cloud' }, { label: 'طبقة الأوزون', icon: 'sun' }, { label: 'سطح الأرض', icon: 'mountain' }] }),
   cards: () => ({ items: [{ label: 'أزرق: موجة قصيرة', icon: 'drop' }, { label: 'أحمر: موجة طويلة', icon: 'flame' }] }),
   meter: () => ({ value: 5.5, max: 10, unit: 'مرات أكتر', items: [{ label: 'الأزرق بيتشتت أكتر' }] }),
+  // only used when a channel style asks for them (see STYLE MIX below)
+  photo: () => ({ query: 'blue sky clouds', items: [{ label: 'السما', icon: 'cloud' }] }),
+  type: () => ({ items: [{ label: 'الضوء بيتشتت', icon: 'sun' }, { label: 'الأزرق أكتر', icon: 'drop' }] }),
 };
-const TYPE_FOR = { body: 'concept', zoom: 'concept', flow: 'process', cycle: 'process', timeline: 'process', chart: 'stat', layers: 'concept', cards: 'compare', meter: 'stat' };
+const TYPE_FOR = { body: 'concept', zoom: 'concept', flow: 'process', cycle: 'process', timeline: 'process', chart: 'stat', layers: 'concept', cards: 'compare', meter: 'stat', photo: 'concept', type: 'concept' };
 
 function mockStoryboard(userMsg, systemMsg) {
   const words = [...userMsg.matchAll(/(\d+):\S+@([\d.]+)/g)].map((m) => ({ i: +m[1], t: +m[2] }));
   const n = words.length;
   const duration = Number((userMsg.match(/DURATION:\s*([\d.]+)/) || [])[1]) || n / 2.6;
   const force = (systemMsg.match(/TEST MODE: use template "(\w+)"/) || [])[1];
-  const count = Math.max(2, Math.min(8, Math.round(duration / 3)));
+  // a channel style (server/style/apply.mjs) ends the prompt with a machine-readable line; a real LLM reads the
+  // prose above it — the mock follows the line, so tests can check the plumbing (scene count + template mix)
+  const mix = /STYLE MIX: photo=([\d.]+) type=([\d.]+) diagram=([\d.]+) target=(\d+)/.exec(systemMsg);
+  const count = mix ? Math.max(2, Math.min(30, Math.floor(n / 2), Number(mix[4]))) : Math.max(2, Math.min(8, Math.round(duration / 3)));
   // Deliberately messy so the validator has work: unsorted, an out-of-range index,
   // first scene not an intro, and the same template three times in a row.
-  const pool = force ? Array(count).fill(force) : ['zoom', 'cards', 'cards', 'cards', 'flow', 'meter', 'chart', 'body', 'cycle', 'layers', 'timeline'];
+  let pool = force ? Array(count).fill(force) : ['zoom', 'cards', 'cards', 'cards', 'flow', 'meter', 'chart', 'body', 'cycle', 'layers', 'timeline'];
+  if (mix && !force) {
+    const nType = Math.round(Number(mix[2]) * count), nPhoto = Math.round(Number(mix[1]) * count);
+    const diagrams = ['zoom', 'cards', 'flow', 'meter', 'chart', 'body', 'cycle', 'layers', 'timeline'];
+    pool = Array.from({ length: count }, (_, k) => diagrams[k % diagrams.length]);
+    // spread the requested type/photo scenes evenly over the video
+    for (let j = 0; j < nType; j++) pool[Math.min(count - 1, Math.floor(((j + 0.5) * count) / Math.max(1, nType)))] = 'type';
+    for (let j = 0; j < nPhoto; j++) { const k = Math.min(count - 1, Math.floor(((j + 0.25) * count) / Math.max(1, nPhoto))); if (pool[k] !== 'type') pool[k] = 'photo'; }
+  }
   const scenes = [];
   for (let k = 0; k < count; k++) {
     const at = Math.round((k * n) / count);
@@ -402,13 +416,18 @@ async function youtubeMock(req, res, url) {
   return json(res, 404, { error: 'mock yt: ' + p });
 }
 
+const llmLog = [];
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
+    if (url.pathname === '/llm/_log') return json(res, 200, { calls: llmLog });
     if (req.method === 'POST' && url.pathname.endsWith('/chat/completions')) {
       const body = JSON.parse((await readBody(req)).toString('utf8'));
       const sys = body.messages.find((m) => m.role === 'system')?.content || '';
       const user = body.messages.filter((m) => m.role === 'user').pop()?.content || '';
+      // storyboard-family prompts are kept so tests can check what the model was asked (GET /llm/_log)
+      const task = (/\[\[TASK:(STORYBOARD|REVIEW|SCENE)\]\]/.exec(sys) || [])[1];
+      if (task) { llmLog.push({ task, system: sys, user: user.slice(0, 400) }); if (llmLog.length > 200) llmLog.shift(); }
       let reply;
       if (sys.includes('[[TASK:SCRIPT]]')) {
         reply = mockScript((user.match(/TOPIC:\s*(.*)/) || [])[1] || '', Number((user.match(/TARGET_WORDS:\s*(\d+)/) || [])[1]) || (/TARGET_WORDS:\s*auto/.test(user) ? 52 : 26));

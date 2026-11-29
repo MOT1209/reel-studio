@@ -19,6 +19,7 @@ import * as PV from './providers.mjs';
 import { srcToOut, outToSrc, isHold } from './timeline.mjs';
 import { assembleProject, chapterDuration as chDuration, chapterFolder, chapterEdit } from './chapters.mjs';
 import { checkChapterJoin } from './chapter-qc.mjs';
+import * as ST from './style/project.mjs';
 
 const tail = (text, n = 28) => String(text || '').trim().split(/\s+/).slice(-n).join(' ');
 
@@ -239,10 +240,12 @@ export function makeStages(ctx) {
     }
   }
 
-  async function storyboardScope(p, S, signal) {
+  async function storyboardScope(p, S, signal, plan = null) {
     const s = getSettings();
     const duration = S.voice.duration;
-    const sbCtx = { title: S.script.title, words: S.words, duration, forceTemplate: p.options.forceTemplate };
+    // channel style: structured constraints for the LLM (presentation only — the narration decides the content)
+    const style = ST.constraintsFor(plan, duration);
+    const sbCtx = { title: S.script.title, words: S.words, duration, forceTemplate: p.options.forceTemplate, style };
     const emit = (d) => bus(p.id).emit('event', { type: 'llm', data: { stage: 'storyboard', delta: d } });
     bus(p.id).emit('event', { type: 'llm', data: { stage: 'storyboard', reset: true } });
     const first = await chatStream(s, storyboardMessages(sbCtx), { signal, onDelta: emit, temperature: 0.6 });
@@ -263,6 +266,12 @@ export function makeStages(ctx) {
       if (signal.aborted) throw e;
       log(p, 'storyboard', `⚠ self-review failed (${e.message}) — keeping the draft`);
     }
+    if (plan) {
+      // transitions drawn from the style's distribution (in a per-video order), low-density item trimming
+      final.storyboard = ST.styleStoryboard(final.storyboard, plan, S === p ? p.id : `${p.id}:${S.id}`);
+      const used = {}; for (const sc of final.storyboard.scenes.slice(1)) used[sc.transition] = (used[sc.transition] || 0) + 1;
+      log(p, 'storyboard', `style «${plan.profileName}» (${plan.intensity}): target ${style.target} scenes, got ${final.storyboard.scenes.length} · transitions ${Object.entries(used).map(([k, v]) => `${k}×${v}`).join(' ') || '—'}`);
+    }
     assertStoryboard(final.storyboard, { words: S.words });
     log(p, 'storyboard', `scene JSON valid (schema ${final.storyboard.scenes.length} scenes)`);
     S.storyboard = final.storyboard;
@@ -274,22 +283,26 @@ export function makeStages(ctx) {
   }
 
   async function storyboard(p, signal) {
+    const { plan, missing } = ST.planFor(p);
+    if (missing) log(p, 'storyboard', `⚠ the channel style of this project was deleted — storyboard without a style`);
     if (p.chapters?.length) {
       for (const ch of p.chapters) {
         if (ch.stages.storyboard === 'done' && ch.storyboard?.scenes?.length) continue;
         if (signal.aborted) throw new Error('cancelled');
         log(p, 'storyboard', `▶ chapter ${ch.index + 1}/${p.chapters.length}: "${ch.title || ('#' + (ch.index + 1))}" (${ch.voice.duration.toFixed(1)} s)`);
-        await storyboardScope(p, ch, signal);
+        await storyboardScope(p, ch, signal, plan);
         ch.stages.storyboard = 'done';
         assembleProject(p);
         save(p);
       }
       assembleProject(p);
+      ST.applyToProject(p, plan);
       save(p);
       log(p, 'storyboard', `long-form storyboard: ${p.storyboard.scenes.length} scenes in ${p.chapters.length} chapters`);
       return;
     }
-    await storyboardScope(p, p, signal);
+    await storyboardScope(p, p, signal, plan);
+    ST.applyToProject(p, plan); // palette, captions, motion, audio levels for the renderer (user-set values win)
   }
 
   // ---- render ---------------------------------------------------------------------------------------------
