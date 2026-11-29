@@ -164,7 +164,7 @@ function openProject(id) {
     if (p.running && selStage !== p.running && !userPicked && selStage !== 'editor') selStage = p.running;
     // don't wipe a field the user is typing in; re-render when they leave it
     const ae = document.activeElement;
-    if (!first && ae && $('#stagePanel')?.contains(ae) && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && ae.type !== 'file') {
+    if (!first && ae && $('#stagePanel')?.contains(ae) && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && !['file', 'checkbox', 'radio'].includes(ae.type)) { // only text being typed
       ae.addEventListener('blur', (ev) => {
         // leaving the field for a button in the panel: rebuild after that button's click (or when it is left), or
         // the click would land on a button the rebuild already removed
@@ -196,7 +196,7 @@ function openProject(id) {
   });
   es.addEventListener('progress', (ev) => {
     const pg = JSON.parse(ev.data);
-    if (pg.stage === 'publish') { const b = $('#pubBar'); if (b) b.style.width = pg.frame + '%'; graph?.setProgress(pg.frame, 'publish'); return; }
+    if (pg.stage === 'publish') { const b = pg.job && document.querySelector(`.pubjob[data-job="${pg.job}"] [data-pubbar]`); if (b) b.style.width = pg.frame + '%'; graph?.setProgress(pg.frame, 'publish'); return; }
     live.progress = pg;
     const pct = (100 * live.progress.frame) / live.progress.total;
     graph?.setProgress(pct);
@@ -470,16 +470,7 @@ function renderStagePanel() {
           <img src="${file(o.file).replace(/\?v=.*$/, '')}?v=${tv}" alt="${esc(VARIANT_LABEL[o.variant] || o.variant)}"><span>${esc(VARIANT_LABEL[o.variant] || o.variant)}${i === (t.chosen ?? 0) ? ' ✔' : ''}</span></button>`).join('')}</div>
         <div class="tools"><a class="btnlink" href="${file(t.options[t.chosen ?? 0].file).replace(/\?v=.*$/, '')}?v=${tv}" download="${esc(p.id)}-thumbnail.jpg">⬇ تحميل المختارة</a></div>` : ''}
       ${p.publish?.thumbnail?.error ? `<p class="err">${esc(p.publish.thumbnail.error)}</p>` : ''}</div>`;
-    const pb = p.publish || { status: 'idle', log: [] };
-    html += '<div class="publish"><h4>النشر على يوتيوب</h4>';
-    if (pb.status === 'done') html += '<p>✔ اتنشر (' + esc(pb.privacy) + ') على «' + esc(pb.channel?.title || '') + '»: <a href="' + esc(pb.url) + '" target="_blank" rel="noopener">' + esc(pb.url) + '</a></p>';
-    if (pb.status === 'running') html += '<div class="bar"><i id="pubBar" style="width:' + Math.round((pb.progress || 0) * 100) + '%"></i></div><p class="hint">بيرفع… <button class="small danger" id="btnPubCancel">إلغاء</button></p>';
-    if (pb.status === 'error') html += '<p class="err">' + esc(pb.error) + '</p>';
-    if (pb.status !== 'running') html += '<div class="row2"><select id="pubPrivacy"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select>'
-      + '<button id="btnPublish" class="primary">' + (pb.status === 'done' ? 'انشر نسخة تانية' : '⬆ انشر على يوتيوب') + '</button><span class="hint" id="pubHint"></span></div>';
-    html += '<label class="row"><input type="checkbox" id="optPublish" ' + (p.options?.publish ? 'checked' : '') + '> انشر تلقائيًا لما الرندر يخلص</label>';
-    if (pb.log?.length) html += '<div class="log">' + esc(pb.log.join('\n')) + '</div>';
-    html += '</div>';
+    html += publishPanel(p);
   }
   if (p.script?.sources?.length && s === 'render') html += `<div class="sources"><h4>المصادر</h4>${p.script.sources.map((x) => `<div>${esc(x)}</div>`).join('')}</div>`;
   el.innerHTML = html;
@@ -493,17 +484,7 @@ function renderStagePanel() {
     if (r !== undefined && thumbDraft.get(p.id) === sent) thumbDraft.delete(p.id); // keep what was typed after sending
   });
   document.querySelectorAll('[data-thumb]').forEach((b) => b.addEventListener('click', () => chooseThumb(Number(b.dataset.thumb))));
-  $('#btnPublish')?.addEventListener('click', async () => {
-    const priv = $('#pubPrivacy').value;
-    if (priv === 'public' && !confirm('هيتنشر Public على قناتك. متأكد؟')) return;
-    act(() => api('/api/projects/' + p.id + '/publish', { method: 'POST', body: JSON.stringify({ privacy: priv }) }));
-  });
-  if ($('#pubPrivacy')) {
-    api('/api/settings').then((st) => { $('#pubPrivacy').value = st.youtube?.privacy || 'private'; }).catch(() => {});
-    loadYt().then((y) => { if (!y.linked && $('#btnPublish')) { $('#btnPublish').disabled = true; $('#pubHint').textContent = 'اربط قناتك الأول: الإعدادات ← يوتيوب'; } });
-  }
-  $('#btnPubCancel')?.addEventListener('click', () => act(() => api('/api/projects/' + p.id + '/publish/cancel', { method: 'POST' })));
-  $('#optPublish')?.addEventListener('change', (e) => act(() => api('/api/projects/' + p.id + '/options', { method: 'PUT', body: JSON.stringify({ publish: e.target.checked }) })));
+  if (s === 'render' && p.render) bindPublishPanel(p);
   document.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => { selStage = b.dataset.goto; userPicked = true; render(); }));
   document.querySelectorAll('[data-arop]').forEach((b) => b.addEventListener('click', async () => {
     const op = b.dataset.arop, text = $('#edText').value, first = $('#arProposal');
@@ -688,17 +669,187 @@ $('#btnVoices').addEventListener('click', async () => {
   } catch (err) { out.className = 'testres bad'; out.textContent = '✖ ' + err.message; }
 });
 
+// ---------- publishing (render panel) ----------
+const JOB_LABEL = {
+  awaiting_account: 'مستني ربط الحساب', awaiting_review: 'مستني موافقتك', ready: 'في الطابور', scheduled: 'متجدول',
+  uploading: 'بيرفع', recovering: 'بيكمّل الرفع', published: 'اتنشر', failed: 'فشل', cancelled: 'اتلغى',
+};
+const PLATFORM_NAME = { youtube: 'يوتيوب', tiktok: 'TikTok', facebook: 'فيسبوك', instagram: 'إنستجرام' };
+const ACTIVE_JOB = new Set(['awaiting_account', 'awaiting_review', 'ready', 'scheduled', 'uploading', 'recovering']);
+const fmtWhen = (iso) => { try { return new Date(iso).toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }); } catch { return iso; } };
+const kidsVal = (v) => (v === true ? 'yes' : v === false ? 'no' : '');
+const kidsSelect = (id, v) => `<select id="${id}" aria-label="جمهور الفيديو"><option value="" ${v === '' ? 'selected' : ''}>جمهور الفيديو؟ (لازم تختار)</option><option value="no" ${v === 'no' ? 'selected' : ''}>مش موجّه للأطفال</option><option value="yes" ${v === 'yes' ? 'selected' : ''}>موجّه للأطفال</option></select>`;
+const privSelect = (id, v) => `<select id="${id}" aria-label="الخصوصية">${['private', 'unlisted', 'public'].map((x) => `<option value="${x}" ${v === x ? 'selected' : ''}>${x === 'private' ? 'Private' : x === 'unlisted' ? 'Unlisted' : 'Public'}</option>`).join('')}</select>`;
+
+function jobCard(j) {
+  const m = j.metadata || {};
+  const name = PLATFORM_NAME[j.platform] || j.platform;
+  let h = `<div class="pubjob" data-job="${esc(j.id)}" data-status="${esc(j.status)}"><p><b>${esc(name)}</b>${j.accountName ? ` · «${esc(j.accountName)}»` : ''} · <span class="pill">${esc(JOB_LABEL[j.status] || j.status)}</span></p>`;
+  const cancel = (label = 'إلغاء') => `<button class="small danger" data-act="cancel">${label}</button>`;
+  if (j.status === 'uploading' || j.status === 'recovering') {
+    h += `<div class="bar"><i data-pubbar style="width:${Math.round((j.progress || 0) * 100)}%"></i></div><p class="hint">${j.status === 'recovering' ? `بيستنى ويحاول تاني${j.nextAttemptAt ? ` (${esc(fmtWhen(j.nextAttemptAt))})` : ''} — هيكمّل من آخر جزء وصل` : 'بيرفع…'} ${cancel()}</p>`;
+    if (j.error?.message) h += `<p class="hint">${esc(j.error.message)}</p>`;
+  } else if (j.status === 'awaiting_review') {
+    h += `<p class="hint">راجع البيانات قبل ما يتنشر — مفيش حاجة هتترفع لحد ما توافق.</p>
+      <label>العنوان <input data-f="title" maxlength="100" value="${esc(m.title || '')}"></label>
+      <label>الوصف <textarea data-f="description" rows="5" maxlength="5000">${esc(m.description || '')}</textarea></label>
+      <div class="row2">${privSelect('', m.privacy).replace('<select id=""', '<select data-f="privacy"')}${kidsSelect('', kidsVal(m.madeForKids)).replace('<select id=""', '<select data-f="madeForKids"')}<input type="datetime-local" data-f="when" aria-label="ميعاد النشر (اختياري)"></div>
+      ${j.error?.message ? `<p class="err">${esc(j.error.message)}</p>` : ''}
+      <div class="tools"><button class="primary" data-act="approve">✔ وافق وانشر</button><button class="danger" data-act="reject">✖ ارفض</button></div>`;
+  } else if (j.status === 'awaiting_account') {
+    h += `<p class="hint">${esc(j.error?.message || 'الحساب مش مربوط. المهمة هتبدأ لوحدها أول ما تربطه.')}</p><div class="tools"><button data-act="connect">اربط ${esc(name)}</button>${cancel('إلغاء المهمة')}</div>`;
+  } else if (j.status === 'scheduled' || j.status === 'ready') {
+    h += `<p class="hint">${j.status === 'scheduled' ? `هيتنشر ${esc(fmtWhen(j.scheduledAt))}` : 'هيبدأ الرفع حالًا'} — «${esc(m.title || '')}»</p>${cancel()}`;
+  } else if (j.status === 'failed') {
+    h += `<p class="err">${esc(j.error?.message || 'فشل النشر')}</p><button data-act="retry">↻ حاول تاني</button>`;
+  } else if (j.status === 'published' && j.remote?.url) {
+    h += `<p>✔ اتنشر${j.remote.privacy ? ` (${esc(j.remote.privacy)})` : ''}: <a href="${esc(j.remote.url)}" target="_blank" rel="noopener" dir="ltr">${esc(j.remote.url)}</a></p>`;
+  }
+  for (const w of j.warnings || []) h += `<p class="hint">⚠ ${esc(w)}</p>`;
+  return h + '</div>';
+}
+
+function publishPanel(p) {
+  const pb = p.publish || { status: 'idle', log: [] };
+  const jobs = pb.jobs || [];
+  const mode = p.publishing?.mode || (p.options?.publish ? 'auto' : 'manual');
+  const active = jobs.filter((j) => ACTIVE_JOB.has(j.status));
+  const lastCreated = jobs.length ? jobs[jobs.length - 1].createdAt : null;
+  // the cards: every job still in progress, else the jobs of the last publish (one per channel); plus every failed job
+  // that nothing newer replaced on the same account, so its retry button is always reachable
+  const lane = (j) => `${j.platform}|${j.accountId || ''}`;
+  const replaced = (j) => jobs.some((k) => k !== j && lane(k) === lane(j) && k.createdAt > j.createdAt && (k.status === 'published' || ACTIVE_JOB.has(k.status)));
+  const base = active.length ? active : jobs.filter((j) => j.createdAt.slice(0, 16) === (lastCreated || '').slice(0, 16));
+  const cards = [...base, ...jobs.filter((j) => j.status === 'failed' && !base.includes(j) && !replaced(j))];
+  let h = '<div class="publish" id="publishPanel"><h4>النشر</h4>';
+  h += `<label class="row2">طريقة النشر <select id="pubMode" aria-label="طريقة النشر">
+    <option value="manual" ${mode === 'manual' ? 'selected' : ''}>يدوي — بتنشر بنفسك</option>
+    <option value="review" ${mode === 'review' ? 'selected' : ''}>مراجعة — يجهّز النشر ويستنى موافقتك</option>
+    <option value="auto" ${mode === 'auto' ? 'selected' : ''}>تلقائي — ينشر أول ما الرندر يخلص</option></select></label>`;
+  h += '<fieldset class="pubchannels"><legend>قنوات يوتيوب (للنشر اليدوي والتلقائي والمراجعة)</legend><div id="pubChannels" class="hint">بنحمّل القنوات…</div></fieldset>';
+  h += cards.map(jobCard).join('');
+  if (!jobs.length && pb.status === 'done' && pb.url) h += `<p>✔ اتنشر (${esc(pb.privacy || '')}) على «${esc(pb.channel?.title || '')}»: <a href="${esc(pb.url)}" target="_blank" rel="noopener">${esc(pb.url)}</a></p>`;
+  else if (!jobs.length && pb.status === 'error' && pb.error) h += `<p class="err">${esc(pb.error)}</p>`;
+  if (!active.length) {
+    const published = jobs.some((j) => j.status === 'published') || pb.status === 'done';
+    h += `<div class="row2" id="pubNew">${privSelect('pubPrivacy', '')}${kidsSelect('pubKids', '')}<input type="datetime-local" id="pubWhen" aria-label="ميعاد النشر (اختياري)">
+      <button id="btnPublish" class="primary" data-again="${published ? 1 : 0}">${published ? 'انشر نسخة تانية' : '⬆ انشر على يوتيوب'}</button><span class="hint" id="pubHint"></span></div>`;
+  }
+  if (jobs.length > cards.length) h += `<details class="pubhist"><summary>كل محاولات النشر (${jobs.length})</summary>${jobs.slice().reverse().map((j) => `<div class="hint">${esc(PLATFORM_NAME[j.platform] || j.platform)}${j.accountName ? ` «${esc(j.accountName)}»` : ''} · ${esc(JOB_LABEL[j.status] || j.status)} · ${esc(fmtWhen(j.createdAt))}${j.remote?.url ? ` · <a href="${esc(j.remote.url)}" target="_blank" rel="noopener" dir="ltr">${esc(j.remote.url)}</a>` : ''}${j.error?.message && j.status === 'failed' ? ` · ${esc(j.error.message)}` : ''}</div>`).join('')}</details>`;
+  const log = cards.length === 1 && cards[0].log?.length ? cards[0].log : !jobs.length ? pb.log || [] : [];
+  if (log.length) h += '<div class="log">' + esc(log.join('\n')) + '</div>';
+  return h + '</div>';
+}
+
+/** The channels this project publishes to: "youtube:<id>" targets, or the default channel for a plain "youtube". */
+function projectChannels(p, channels) {
+  const t = (p.publishing?.targets || [{ platform: 'youtube' }]).filter((x) => x.platform === 'youtube');
+  const ids = t.map((x) => x.accountId || channels.find((c) => c.default)?.id).filter(Boolean);
+  return new Set(ids.filter((id) => channels.some((c) => c.id === id)));
+}
+
+const pubDraft = {}; // project id → { pubPrivacy, pubKids, pubWhen } not yet sent
+const reviewDraft = {}; // job id → review form values not yet sent
+function bindPublishPanel(p) {
+  const panel = $('#publishPanel');
+  if (!panel) return;
+  const jobApi = (id, action, body) => act(() => api(`/api/publish/jobs/${id}/${action}`, { method: 'POST', body: JSON.stringify(body || {}) }));
+  const when = (el) => (el?.value ? new Date(el.value).toISOString() : null);
+  $('#pubMode')?.addEventListener('change', (e) => act(() => api('/api/projects/' + p.id + '/options', { method: 'PUT', body: JSON.stringify({ publishMode: e.target.value }) })));
+  // review edits survive a panel rebuild (a project update arrives while you type): kept per job until approved/rejected
+  panel.querySelectorAll('.pubjob[data-status="awaiting_review"]').forEach((card) => {
+    const d = reviewDraft[card.dataset.job] || (reviewDraft[card.dataset.job] = {});
+    card.querySelectorAll('[data-f]').forEach((el) => {
+      if (d[el.dataset.f] != null) el.value = d[el.dataset.f];
+      el.addEventListener('input', () => { d[el.dataset.f] = el.value; });
+      el.addEventListener('change', () => { d[el.dataset.f] = el.value; });
+    });
+  });
+  const settle = (id, pr) => pr.then((r) => { if (r !== undefined) delete reviewDraft[id]; return r; });
+  panel.querySelectorAll('.pubjob [data-act]').forEach((btn) => btn.addEventListener('click', () => {
+    const card = btn.closest('.pubjob'), id = card.dataset.job, f = (k) => card.querySelector(`[data-f="${k}"]`);
+    const a = btn.dataset.act;
+    if (a === 'cancel' || a === 'retry') return jobApi(id, a);
+    if (a === 'connect') return openSettings('youtube').catch((e) => toast(e.message, 'bad'));
+    if (a === 'reject') { if (confirm('ترفض النشر ده؟')) settle(id, jobApi(id, 'reject')); return; }
+    if (a === 'approve') {
+      const priv = f('privacy').value, kidsV = f('madeForKids').value;
+      if (!kidsV) { toast('اختار جمهور الفيديو الأول', 'bad'); f('madeForKids').focus(); return; }
+      if (priv === 'public' && !confirm('هيتنشر Public على القناة. متأكد؟')) return;
+      settle(id, jobApi(id, 'approve', { metadata: { title: f('title').value, description: f('description').value, privacy: priv, madeForKids: kidsV }, ...(when(f('when')) ? { scheduledAt: when(f('when')) } : {}) }));
+    }
+  }));
+  // channel choice (saved on the project: used by the publish button and by review/auto after a render)
+  // async results belong to this panel only: another project may be open by the time they arrive
+  const owns = (el) => el?.isConnected && current?.id === p.id;
+  const chBox = $('#pubChannels'), btnNow = $('#btnPublish');
+  loadYt().then((y) => {
+    const box = chBox;
+    if (!owns(box)) return;
+    const chans = y.channels || [];
+    if (!chans.length) { box.innerHTML = 'مفيش قناة مربوطة — <button type="button" class="small" id="pubLinkCh">اربط قناة</button> (لو نشرت دلوقتي المهمة هتستنى لحد ما تربط)'; $('#pubLinkCh')?.addEventListener('click', () => openSettings('youtube').catch((e) => toast(e.message, 'bad'))); return; }
+    const sel = projectChannels(p, chans);
+    // a channel saved on the project but not linked now: shown (and kept), so publishing waits for it instead of
+    // going to another channel
+    const unlinked = (p.publishing?.targets || []).filter((x) => x.platform === 'youtube' && x.accountId && !chans.some((c) => c.id === x.accountId)).map((x) => x.accountId);
+    box.className = 'chlist';
+    box.innerHTML = chans.map((c) => `<label class="row"><input type="checkbox" value="${esc(c.id)}" ${sel.has(c.id) ? 'checked' : ''}> ${esc(c.title)}${c.default ? ' <span class="hint">(الافتراضية)</span>' : ''}</label>`).join('')
+      + unlinked.map((id) => `<label class="row hint"><input type="checkbox" value="${esc(id)}" checked disabled data-unlinked="1"> <span dir="ltr">${esc(id)}</span> — مش مربوطة دلوقتي (النشر هيستنى لحد ما تربطها)</label>`).join('');
+    box.querySelectorAll('input').forEach((cb) => cb.addEventListener('change', () => {
+      const ids = [...box.querySelectorAll('input:checked')].map((x) => x.value);
+      if (!ids.length) { cb.checked = true; toast('لازم قناة واحدة على الأقل', 'bad'); return; }
+      const others = (p.publishing?.targets || []).filter((x) => x.platform !== 'youtube').map((x) => (x.accountId ? `${x.platform}:${x.accountId}` : x.platform));
+      act(() => api('/api/projects/' + p.id + '/options', { method: 'PUT', body: JSON.stringify({ publishTargets: [...others, ...ids.map((id) => `youtube:${id}`)] }) }));
+    }));
+    const btn = btnNow;
+    if (owns(btn) && chans.length > 1) btn.textContent = `${btn.dataset.again === '1' ? 'انشر نسخة تانية' : '⬆ انشر'} على ${sel.size} ${sel.size === 1 ? 'قناة' : 'قنوات'}`;
+  });
+  const btn = $('#btnPublish');
+  if (!btn) return;
+  // the panel is rebuilt on every project update (a channel ticked, a job moving on): keep what the user picked
+  const draft = pubDraft[p.id] || (pubDraft[p.id] = {});
+  if (draft.busy) btn.disabled = true; // a request still pending: the rebuilt button stays disabled too
+  for (const id of ['pubPrivacy', 'pubKids', 'pubWhen']) {
+    const el = $('#' + id);
+    if (draft[id] != null) el.value = draft[id];
+    el.addEventListener('change', () => { draft[id] = el.value; });
+  }
+  const privEl = $('#pubPrivacy'), kidsEl = $('#pubKids');
+  api('/api/settings').then((st) => {
+    if (owns(privEl) && draft.pubPrivacy == null) privEl.value = st.youtube?.privacy || 'private';
+    if (owns(kidsEl) && draft.pubKids == null && st.youtube?.madeForKids) kidsEl.value = st.youtube.madeForKids;
+  }).catch(() => {});
+  btn.addEventListener('click', () => {
+    const priv = $('#pubPrivacy').value, kidsV = $('#pubKids').value;
+    if (!kidsV) { toast('اختار جمهور الفيديو: موجّه للأطفال ولا لأ', 'bad'); $('#pubKids').focus(); return; }
+    const channels = [...panel.querySelectorAll('#pubChannels input:checked')].map((x) => x.value);
+    if (priv === 'public' && !confirm(`هيتنشر Public على ${channels.length > 1 ? `${channels.length} قنوات` : 'قناتك'}. متأكد؟`)) return;
+    if (draft.busy) return; // one request at a time (kept outside the button, which a rebuild replaces)
+    draft.busy = true; btn.disabled = true;
+    act(() => api('/api/projects/' + p.id + '/publish', { method: 'POST', body: JSON.stringify({ privacy: priv, channels, metadata: { youtube: { madeForKids: kidsV } }, scheduledAt: when($('#pubWhen')), allowDuplicate: btn.dataset.again === '1' }) }))
+      .then((r) => {
+        if (r !== undefined) delete draft.pubWhen; // the time is kept when the request failed (a retry must not publish now)
+        delete draft.busy;
+        const cur = $('#btnPublish'); // the button on screen now (the panel may have been rebuilt meanwhile)
+        if (cur && current?.id === p.id) cur.disabled = false;
+      });
+  });
+}
+
 // ---------- youtube ----------
 let YT = { linked: false };
 async function loadYt() {
   try { YT = await api('/api/youtube'); } catch { YT = { linked: false }; }
   const box = $('#ytStatus');
   if (box) {
+    const chans = YT.channels || (YT.channel ? [{ ...YT.channel, default: true }] : []);
     box.innerHTML = YT.linked
-      ? (YT.channel?.thumbnail ? '<img src="' + esc(YT.channel.thumbnail) + '" alt="">' : '') + '<span class="ok">✔ مربوط بقناة «' + esc(YT.channel?.title || '?') + '»</span>'
-      : '<span class="bad">' + (YT.configured ? 'القناة مش مربوطة — دوس «حفظ واربط القناة»' : 'لسه مفيش Client ID و Client secret — اتبع الخطوات تحت') + '</span>';
-    $('#btnYtUnlink').hidden = !YT.linked;
-    $('#btnYtLink').textContent = YT.linked ? 'اربط قناة تانية' : 'حفظ واربط القناة';
+      ? `<p class="ok">✔ ${chans.length > 1 ? `${chans.length} قنوات مربوطة` : 'قناة مربوطة'}</p><ul class="ytchannels">${chans.map((c) => `<li data-ch="${esc(c.id)}">${c.thumbnail ? `<img src="${esc(c.thumbnail)}" alt="">` : ''}<span>«${esc(c.title || c.id)}»</span>
+          ${c.default ? '<span class="pill">الافتراضية</span>' : '<button type="button" class="small" data-ytdef>خليها الافتراضية</button>'}
+          <button type="button" class="small danger" data-ytunlink>فك الربط</button></li>`).join('')}</ul>`
+      : '<span class="bad">' + (YT.configured ? 'مفيش قناة مربوطة — دوس «حفظ واربط القناة»' : 'لسه مفيش Client ID و Client secret — اتبع الخطوات تحت') + '</span>';
+    $('#btnYtUnlink').hidden = chans.length < 2;
+    $('#btnYtLink').textContent = YT.linked ? '+ اربط قناة تانية' : 'حفظ واربط القناة';
     if (!YT.configured) $('#ytGuide').open = true;
   }
   const row = $('#newPublishRow');
@@ -712,16 +863,28 @@ $('#btnYtLink').addEventListener('click', async () => {
     const st = await loadYt();
     if (!st.configured) { $('#settingsErr').textContent = 'اكتب Client ID و Client secret الأول.'; return; }
     window.open('/oauth/youtube/start', 'ytlink', 'width=520,height=720');
-    const t0 = Date.now();
+    const t0 = Date.now(), before = JSON.stringify((st.channels || []).map((c) => c.id));
     const poll = setInterval(async () => {
       const s2 = await loadYt();
-      if ((s2.linked && s2.channel?.id !== st.channel?.id) || Date.now() - t0 > 180000) clearInterval(poll);
+      if (JSON.stringify((s2.channels || []).map((c) => c.id)) !== before || Date.now() - t0 > 180000) clearInterval(poll);
     }, 2000);
   } catch (e) { $('#settingsErr').textContent = e.message; }
 });
 window.addEventListener('message', (e) => { if (e.origin === location.origin && e.data && 'youtube' in e.data) loadYt(); });
+// one channel: make it the default / unlink it (the list is re-rendered by loadYt, so the listener sits on the box)
+$('#ytStatus')?.addEventListener('click', async (e) => {
+  const li = e.target.closest('li[data-ch]');
+  if (!li) return;
+  const id = encodeURIComponent(li.dataset.ch), title = li.querySelector('span')?.textContent || '';
+  if (e.target.matches('[data-ytdef]')) { await act(() => api(`/api/youtube/channels/${id}/default`, { method: 'POST' })); loadYt(); }
+  if (e.target.matches('[data-ytunlink]')) {
+    if (!confirm(`تفك ربط ${title}؟ المهام اللي رايحة للقناة دي هتستنى لحد ما تربطها تاني.`)) return;
+    await act(() => api(`/api/youtube/channels/${id}`, { method: 'DELETE' }));
+    loadYt();
+  }
+});
 $('#btnYtUnlink').addEventListener('click', async () => {
-  if (!confirm('تفك ربط القناة؟ مش هتقدر تنشر لحد ما تربطها تاني.')) return;
+  if (!confirm('تفك ربط كل القنوات؟ مش هتقدر تنشر لحد ما تربطها تاني.')) return;
   await act(() => api('/api/youtube', { method: 'DELETE' }));
   loadYt();
 });

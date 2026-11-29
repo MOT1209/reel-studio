@@ -247,69 +247,155 @@ async function stockMock(req, res, url) {
 }
 
 // ---- fake YouTube ------------------------------------------------------------------------
-const yt = { codes: new Map(), sessions: new Map(), last: null, tokens: new Set(), denyAll: false, revokeAfterChunks: 0 };
+// test controls (POST /yt/_control): denyAll, revokeAfterChunks, failChunks (list of actions for the next chunk PUTs:
+// { status } answers with that status, { drop: 'before' | 'after' } cuts the connection before/after storing the bytes),
+// expireAll (every session answers 404), expireNow (drop the open sessions once), initFail ({ status, reason }), chunkDelayMs, thumbFail / thumbForbidden
+// nextChannel ({ id, title }): the channel the next consent picks (default UCmock); refresh tokens are per channel
+const MOCK_CHANNEL = { id: 'UCmock', title: 'قناة تجريبية' };
+const BASE_SCOPE = 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly';
+const yt = { codes: new Map(), sessions: new Map(), last: null, tokens: new Map(), refresh: new Map([['mock-refresh', { ...MOCK_CHANNEL, scope: BASE_SCOPE }]]), nextChannel: null, denyAll: false, revokeAfterChunks: 0,
+  failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [] };
 const sha256url = (s) => crypto.createHash('sha256').update(s).digest('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 async function youtubeMock(req, res, url) {
   const p = url.pathname, auth = req.headers.authorization || '';
   const authed = () => !yt.denyAll && yt.tokens.has(auth.replace(/^Bearer /, ''));
+  const chanOf = () => yt.tokens.get(auth.replace(/^Bearer /, '')) || MOCK_CHANNEL;
+  const scopeOf = () => yt.tokens.get(auth.replace(/^Bearer /, ''))?.scope || BASE_SCOPE;
   // test controls: revoke every access token after N more chunks / reject every token
-  if (p === '/yt/_control' && req.method === 'POST') { Object.assign(yt, JSON.parse((await readBody(req)).toString() || '{}')); return json(res, 200, { ok: true }); }
+  if (p === '/yt/_control' && req.method === 'POST') {
+    const { expireNow, releaseRefresh, ...o } = JSON.parse((await readBody(req)).toString() || '{}');
+    if (expireNow) yt.sessions.clear(); // every open session is gone (YouTube expired them)
+    if (releaseRefresh) { const r = yt.heldRefresh; yt.heldRefresh = null; r?.(); } // answer the held refresh now
+    Object.assign(yt, o);
+    return json(res, 200, { ok: true });
+  }
+  if (p === '/yt/_reset' && req.method === 'POST') { Object.assign(yt, { thumbDelayMs: 0, failProbes: 0, probe401: 0, probeExpire: 0, probeRetryAfter: 0, refreshDelayMs: 0, refreshFailNext: null, refreshHold: false, playlistLookupFail: 0, refreshFailStatus: 0, refreshRetryAfter: 0, revokeDelayMs: 0, failChunks: [], expireAll: false, initFail: null, chunkDelayMs: 0, thumbFail: false, denyAll: false, revokeAfterChunks: 0, last: null, stats: { sessions: 0, probes: 0, chunks: 0, dupBytes: 0 }, playlist: [], thumbs: [], revoked: [] }); yt.sessions.clear(); return json(res, 200, { ok: true }); }
+  if (p === '/yt/_stats') return json(res, 200, { ...yt.stats, playlist: yt.playlist, thumbs: yt.thumbs, revoked: yt.revoked || [], open: [...yt.sessions.values()].filter((x) => !x.done).length });
   if (p === '/yt/auth' && req.method === 'GET') { // consent screen → immediate "Allow"
     const q = url.searchParams;
     if (!q.get('client_id') || !q.get('code_challenge') || q.get('code_challenge_method') !== 'S256') return json(res, 400, { error: 'invalid_request' });
     const code = 'mock-code-' + crypto.randomBytes(6).toString('hex');
-    yt.codes.set(code, { challenge: q.get('code_challenge'), redirect: q.get('redirect_uri') });
+    yt.codes.set(code, { challenge: q.get('code_challenge'), redirect: q.get('redirect_uri'), channel: yt.nextChannel || MOCK_CHANNEL, scope: q.get('scope') || BASE_SCOPE });
+    yt.nextChannel = null;
     res.writeHead(302, { Location: `${q.get('redirect_uri')}?code=${code}&state=${encodeURIComponent(q.get('state'))}&scope=${encodeURIComponent(q.get('scope'))}` });
     return res.end();
   }
   if (p === '/yt/token' && req.method === 'POST') {
     const f = new URLSearchParams((await readBody(req)).toString());
     if (!f.get('client_secret')) return json(res, 401, { error: 'invalid_client' });
+    let channel, refresh;
     if (f.get('grant_type') === 'authorization_code') {
       const c = yt.codes.get(f.get('code'));
       if (!c || c.redirect !== f.get('redirect_uri') || sha256url(f.get('code_verifier') || '') !== c.challenge) return json(res, 400, { error: 'invalid_grant', error_description: 'bad code/verifier' });
       yt.codes.delete(f.get('code'));
-    } else if (f.get('grant_type') !== 'refresh_token' || f.get('refresh_token') !== 'mock-refresh') return json(res, 400, { error: 'invalid_grant' });
+      channel = { ...c.channel, scope: c.scope };
+      refresh = channel.id === MOCK_CHANNEL.id ? 'mock-refresh' : `mock-refresh-${channel.id}`;
+      yt.refresh.set(refresh, channel);
+    } else if (f.get('grant_type') === 'refresh_token' && (yt.refreshDelayMs || yt.refreshFailNext || yt.refreshHold)) {
+      // test control: a slow refresh (relink while it is in flight), optionally answered with an error;
+      // refreshHold keeps it until POST /yt/_control { releaseRefresh: true } (stats.refreshHeld says it arrived)
+      const fail = yt.refreshFailNext; yt.refreshFailNext = null;
+      const delay = yt.refreshDelayMs; yt.refreshDelayMs = 0;
+      if (yt.refreshHold) { yt.refreshHold = false; yt.stats.refreshHeld = (yt.stats.refreshHeld || 0) + 1; await new Promise((r) => { yt.heldRefresh = r; }); }
+      else await new Promise((r) => setTimeout(r, delay));
+      if (fail) {
+        const st = yt.refreshFailStatus || 400; yt.refreshFailStatus = 0; // e.g. 429 with refreshRetryAfter (seconds)
+        if (yt.refreshRetryAfter) { res.setHeader('Retry-After', String(yt.refreshRetryAfter)); yt.refreshRetryAfter = 0; }
+        return json(res, st, { error: fail });
+      }
+      if (!yt.refresh.has(f.get('refresh_token'))) return json(res, 400, { error: 'invalid_grant' });
+      channel = yt.refresh.get(f.get('refresh_token'));
+    } else if (f.get('grant_type') !== 'refresh_token' || !yt.refresh.has(f.get('refresh_token'))) return json(res, 400, { error: 'invalid_grant' });
+    else channel = yt.refresh.get(f.get('refresh_token'));
     const at = 'mock-access-' + crypto.randomBytes(6).toString('hex');
-    yt.tokens.add(at);
-    return json(res, 200, { access_token: at, expires_in: 3599, token_type: 'Bearer', ...(f.get('grant_type') === 'authorization_code' ? { refresh_token: 'mock-refresh' } : {}) });
+    yt.tokens.set(at, channel);
+    return json(res, 200, { access_token: at, expires_in: 3599, token_type: 'Bearer', scope: channel.scope || BASE_SCOPE, ...(refresh ? { refresh_token: refresh } : {}) });
   }
-  if (p === '/yt/revoke') return json(res, 200, {});
+  if (p === '/yt/revoke') {
+    const t0 = url.searchParams.get('token');
+    yt.stats.revokeRequests = (yt.stats.revokeRequests || 0) + 1; yt.stats.revoking = t0; // which grant is being revoked
+    if (yt.revokeDelayMs) await new Promise((r) => setTimeout(r, yt.revokeDelayMs));
+  }
+  if (p === '/yt/revoke') { const t = url.searchParams.get('token'); if (t && t !== 'mock-refresh') yt.refresh.delete(t); yt.revoked = [...(yt.revoked || []), t]; return json(res, 200, {}); }
   if (p === '/yt/api/channels') {
     if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
-    return json(res, 200, { items: [{ id: 'UCmock', snippet: { title: 'قناة تجريبية', thumbnails: { default: { url: '' } } } }] });
+    { const c = chanOf(); return json(res, 200, { items: [{ id: c.id, snippet: { title: c.title, thumbnails: { default: { url: '' } } } }] }); }
   }
   if (p === '/yt/upload/videos' && req.method === 'POST') {
     if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
     const meta = JSON.parse((await readBody(req)).toString('utf8'));
+    if (yt.initFail?.drop) { yt.initFail = null; return req.socket.destroy(); }
+    if (yt.initFail) { const f = yt.initFail; yt.initFail = null; return json(res, f.status, { error: { message: f.reason || 'init failed', errors: [{ reason: f.reason || 'backendError' }] } }); }
     const sid = crypto.randomBytes(5).toString('hex');
-    yt.sessions.set(sid, { meta, total: Number(req.headers['x-upload-content-length']), got: [] });
+    const total = Number(req.headers['x-upload-content-length']);
+    yt.sessions.set(sid, { meta, total, data: Buffer.alloc(total), have: 0, chunks: 0, done: false, channel: chanOf().id });
+    yt.stats.sessions++;
     res.writeHead(200, { Location: `http://127.0.0.1:${PORT}/yt/session/${sid}` });
     return res.end();
+  }
+  if (p === '/yt/upload/thumbnails/set' && req.method === 'POST') {
+    if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
+    const img = await readBody(req);
+    if (yt.thumbDelayMs) await new Promise((r) => setTimeout(r, yt.thumbDelayMs));
+    // thumbFail / thumbForbidden: a channel without phone verification (YouTube answers 403 forbidden)
+    if (yt.thumbFail || yt.thumbForbidden) return json(res, 403, { error: { message: 'The authenticated user doesnt have permissions to upload and set custom video thumbnails.', errors: [{ reason: 'forbidden' }] } });
+    // a JPEG starts with FF D8, a PNG with 89 50 4E 47; YouTube refuses anything over 2 MB
+    const isJpeg = img[0] === 0xff && img[1] === 0xd8, isPng = img[0] === 0x89 && img[1] === 0x50;
+    if (img.length > 2 * 1024 * 1024 || !(isJpeg || isPng)) return json(res, 400, { error: { message: 'bad image' } });
+    yt.thumb = { videoId: url.searchParams.get('videoId'), bytes: img.length, type: req.headers['content-type'], channel: chanOf().id };
+    yt.thumbs.push(yt.thumb);
+    return json(res, 200, { kind: 'youtube#thumbnailSetResponse', items: [{ default: { url: 'https://i.ytimg.com/mock.jpg' } }] });
+  }
+  if (p === '/yt/api/playlistItems' && req.method === 'GET') {
+    if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
+    if (yt.playlistLookupFail) { const st = yt.playlistLookupFail; yt.playlistLookupFail = 0; return json(res, st, { error: { message: 'mock lookup failure', errors: [{ reason: 'backendError' }] } }); }
+    const items = yt.playlist.filter((x) => x.playlistId === url.searchParams.get('playlistId') && (!url.searchParams.get('videoId') || x.videoId === url.searchParams.get('videoId')));
+    return json(res, 200, { items: items.map((x, i) => ({ id: `pli-${i}`, snippet: { playlistId: x.playlistId, resourceId: { videoId: x.videoId } } })) });
+  }
+  if (p === '/yt/api/playlistItems' && req.method === 'POST') {
+    yt.stats.playlistRequests = (yt.stats.playlistRequests || 0) + 1; // counted before any check: a refused request still counts
+    if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
+    // like YouTube: youtube.upload / youtube.readonly do not allow playlist changes
+    if (!/auth\/youtube(\.force-ssl)?(\s|$)/.test(scopeOf())) return json(res, 403, { error: { message: 'Request had insufficient authentication scopes.', errors: [{ reason: 'insufficientPermissions' }] } });
+    const b = JSON.parse((await readBody(req)).toString('utf8'));
+    yt.playlist.push({ playlistId: b.snippet?.playlistId, videoId: b.snippet?.resourceId?.videoId });
+    return json(res, 200, { id: 'pli-mock', snippet: b.snippet });
   }
   const sm = p.match(/^\/yt\/session\/(\w+)$/);
   if (sm && req.method === 'PUT') {
     const s = yt.sessions.get(sm[1]);
-    if (!s) return json(res, 404, { error: { message: 'no session' } });
-    if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
-    const m = String(req.headers['content-range']).match(/bytes (\d+)-(\d+)\/(\d+)/);
     const body = await readBody(req);
+    if (!s || yt.expireAll) return json(res, 404, { error: { message: 'no session' } });
+    if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
+    const finished = () => json(res, 200, { id: 'mockVid' + sm[1], status: { privacyStatus: s.meta.status.privacyStatus }, snippet: s.meta.snippet });
+    const cr = String(req.headers['content-range'] || '');
+    if (/^bytes \*\/\d+$/.test(cr)) { // status probe
+      yt.stats.probes++;
+      if (yt.probeExpire > 0) { yt.probeExpire--; return json(res, 404, { error: { message: 'no session' } }); }
+      if (yt.failProbes > 0) { yt.failProbes--; if (yt.probeRetryAfter) res.setHeader('Retry-After', String(yt.probeRetryAfter)); return json(res, 503, { error: { message: 'mock probe failure', errors: [{ reason: 'backendError' }] } }); }
+      if (yt.probe401 > 0) { yt.probe401--; return json(res, 401, { error: { message: 'unauthorized' } }); }
+      if (s.done) return finished();
+      if (s.have) res.writeHead(308, { Range: `bytes=0-${s.have - 1}` }); else res.writeHead(308);
+      return res.end();
+    }
+    const m = cr.match(/bytes (\d+)-(\d+)\/(\d+)/);
     if (!m || Number(m[2]) - Number(m[1]) + 1 !== body.length) return json(res, 400, { error: { message: 'bad range' } });
-    s.got.push(body);
+    if (yt.chunkDelayMs) await new Promise((r) => setTimeout(r, yt.chunkDelayMs));
+    const act = yt.failChunks.shift();
+    if (act?.drop === 'before') return req.socket.destroy();
+    if (act?.status) return json(res, act.status, { error: { message: 'mock failure ' + act.status, errors: [{ reason: act.reason || 'backendError' }] } });
+    const start = Number(m[1]);
+    if (start > s.have) { res.writeHead(308, { Range: `bytes=0-${s.have - 1}` }); return res.end(); } // a gap: tell the client what we have
+    yt.stats.dupBytes += Math.max(0, s.have - start);
+    body.copy(s.data, start);
+    s.have = Math.max(s.have, start + body.length);
+    s.chunks++; yt.stats.chunks++;
     if (yt.revokeAfterChunks && --yt.revokeAfterChunks === 0) yt.tokens.clear(); // token revoked before its expiry
-    const have = s.got.reduce((a, b) => a + b.length, 0);
-    if (have < s.total) { res.writeHead(308, { Range: `bytes=0-${have - 1}` }); return res.end(); }
-    yt.last = { meta: s.meta, bytes: have, chunks: s.got.length, mp4: Buffer.concat(s.got).subarray(4, 8).toString() };
-    return json(res, 200, { id: 'mockVid' + sm[1], status: { privacyStatus: s.meta.status.privacyStatus }, snippet: s.meta.snippet });
-  }
-  if (p === '/yt/upload/thumbnails/set' && req.method === 'POST') {
-    if (!authed()) return json(res, 401, { error: { message: 'unauthorized' } });
-    const body = await readBody(req);
-    if (yt.thumbForbidden) return json(res, 403, { error: { message: 'The authenticated user doesnt have permissions to upload and set custom video thumbnails.', errors: [{ reason: 'forbidden' }] } });
-    // a JPEG starts with FF D8; YouTube refuses anything over 2 MB
-    if (body.length > 2 * 1024 * 1024 || body[0] !== 0xff || body[1] !== 0xd8) return json(res, 400, { error: { message: 'bad image' } });
-    yt.thumb = { videoId: url.searchParams.get('videoId'), bytes: body.length, type: req.headers['content-type'] };
-    return json(res, 200, { kind: 'youtube#thumbnailSetResponse', items: [{ default: { url: 'https://i.ytimg.com/mock.jpg' } }] });
+    if (act?.drop === 'after') return req.socket.destroy(); // stored, but the client never hears it
+    if (s.have < s.total) { res.writeHead(308, { Range: `bytes=0-${s.have - 1}` }); return res.end(); }
+    s.done = true;
+    yt.last = { channel: s.channel, meta: s.meta, bytes: s.have, chunks: s.chunks, mp4: s.data.subarray(4, 8).toString(), sha1: crypto.createHash('sha1').update(s.data).digest('hex') };
+    return finished();
   }
   if (p === '/yt/_thumb') return json(res, 200, yt.thumb || null);
   if (p === '/yt/_last') return json(res, 200, yt.last);

@@ -395,10 +395,13 @@ function build(p) {
   const thumbOpt = ts === 'done' ? p.thumbnails.options?.[p.thumbnails.chosen ?? 0] : null;
   chain.push(add({ key: 'thumb', stage: null, w: W, status: ts === 'done' ? 'done' : ts === 'running' ? 'running' : ts === 'error' ? 'error' : 'idle', label: NODE_LABEL.thumb,
     meta: thumbOpt ? `مختار: ${VARIANT_LABEL[thumbOpt.variant] || thumbOpt.variant}` : ts === 'running' ? 'بيتعمل…' : ts === 'error' ? 'فشل' : 'بعد الرندر' }));
-  const pub = p.publish?.status || 'idle';
-  const pubStatus = pub === 'done' ? 'done' : pub === 'running' ? 'running' : pub === 'error' ? 'error' : 'idle';
+  const pub = p.publish?.status || 'idle', job = p.publish?.jobStatus || null;
+  const waiting = job === 'awaiting_review' || job === 'awaiting_account' || job === 'scheduled';
+  const pubStatus = pub === 'done' && !waiting ? 'done' : pub === 'running' ? 'running' : pub === 'error' ? 'error' : waiting ? 'review' : 'idle';
+  const pubMeta = job === 'awaiting_review' ? 'مستني موافقتك' : job === 'awaiting_account' ? 'مستني ربط الحساب' : job === 'scheduled' ? 'متجدول'
+    : job === 'recovering' ? 'بيكمّل الرفع…' : pub === 'done' ? 'اتنشر' : pub === 'running' ? 'بيرفع…' : pub === 'error' ? 'فشل الرفع' : (p.render ? 'جاهز للنشر' : 'بعد الرندر');
   // publishing is the tail of the flow; it has no stage of its own (its controls live in the render panel)
-  chain.push(add({ key: 'publish', stage: null, w: W, status: pubStatus, label: NODE_LABEL.publish, meta: pub === 'done' ? 'اتنشر' : pub === 'running' ? 'بيرفع…' : pub === 'error' ? 'فشل الرفع' : (p.render ? 'جاهز للنشر' : 'بعد الرندر'), auto: true }));
+  chain.push(add({ key: 'publish', stage: null, w: W, status: pubStatus, label: NODE_LABEL.publish, meta: pubMeta, auto: true }));
   // the editor is not part of the automatic flow: it hangs under the render node as a manual node
   const editorReady = !!(p.storyboard && p.words);
   const editor = add({ key: 'editor', stage: 'editor', w: W_ED, status: editorReady ? 'ready' : 'off', label: STAGE_LABEL.editor, meta: editorReady ? 'جاهز للتعديل' : 'بعد الستوري بورد' });
@@ -442,7 +445,7 @@ function lines(p) {
   return out;
 }
 
-const autoOn = (n, p) => (n.key === 'publish' ? !!p.options?.publish : p.approvals?.[n.stage] !== 'wait');
+const autoOn = (n, p) => (n.key === 'publish' ? (p.publishing?.mode || (p.options?.publish ? 'auto' : 'manual')) === 'auto' : p.approvals?.[n.stage] !== 'wait');
 
 // ---------- markup ----------
 function nodeClass(n, selected) {
@@ -546,6 +549,9 @@ function bodyHtml(n, p, { svc = null, previewOn = false } = {}) {
       if (pb.status === 'done') return `<p class="gsmall">اتنشر (${esc(pb.privacy || '')}) على «${esc(pb.channel?.title || '')}»</p>${pb.url ? `<a class="glink" href="${esc(pb.url)}" target="_blank" rel="noopener" dir="ltr">${esc(pb.url)}</a>` : ''}`;
       if (pb.status === 'running') return `<div class="gprog"><i data-gpubprog style="width:${Math.round((pb.progress || 0) * 100)}%"></i></div><p class="gempty">بيرفع على يوتيوب…</p>`;
       if (pb.status === 'error') return `<p class="gerr">${esc(pb.error || 'فشل الرفع')}</p>`;
+      if (pb.jobStatus === 'awaiting_review') return `<p class="gsmall">النشر جاهز ومستني موافقتك — افتح عشان تراجع العنوان والوصف.</p>`;
+      if (pb.jobStatus === 'awaiting_account') return `<p class="gsmall">النشر مستني ربط القناة — هيبدأ لوحده أول ما تربطها.</p><button type="button" class="gconnect" data-gconnect>اربط قناتك</button>`;
+      if (pb.jobStatus === 'scheduled') return `<p class="gsmall">متجدول للنشر.</p>`;
       if (svc && !svc.yt?.linked) return `<p class="gsmall">اربط قناتك على يوتيوب مرة واحدة، وبعدها أي فيديو خلصان يتنشر بضغطة (أو لوحده لو Auto شغال).</p><button type="button" class="gconnect" data-gconnect>اربط قناتك</button>`;
       if (svc?.yt?.linked) return `<p class="gsmall">مربوط بـ «${esc(svc.yt.channel?.title || 'قناتك')}»${p.render ? ' — افتح عشان تنشر.' : '.'}</p>`;
       return empty('النشر بعد الرندر.');

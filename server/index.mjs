@@ -5,7 +5,7 @@ import path from 'node:path';
 import { ROOT, getSettings, getPublicSettings, updateSettings, deleteSecret, resolveFonts } from './settings.mjs';
 import { listVoices, testLlm, testElevenLabs, testDeepgram, testOpenAITts } from './apis.mjs';
 import { STYLE_FILE, EXAMPLES_DIR, readExamples } from './text.mjs';
-import { youtubeStatus, startAuth, finishAuth, unlinkYoutube } from './youtube.mjs';
+import { youtubeStatus, startAuth, finishAuth, unlinkYoutube, setDefaultChannel } from './youtube.mjs';
 
 const TESTS = { llm: testLlm, elevenlabs: testElevenLabs, deepgram: testDeepgram, openaiTts: testOpenAITts };
 import { iconLicenses } from './icons.mjs';
@@ -25,6 +25,8 @@ import * as PV from './providers.mjs';
 import * as SK from './skills.mjs';
 import * as MCP from './mcp.mjs';
 import { PLATFORMS } from './platforms.mjs';
+import * as Q from './publish/queue.mjs';
+import { capabilities as publishCapabilities, getAdapter as publishAdapter } from './publish/registry.mjs';
 
 const HOST = '127.0.0.1';
 // Upload limit for a voice-over (MB). RS_MAX_UPLOAD_MB must be an integer 1–2000.
@@ -164,9 +166,44 @@ async function route(req, res) {
         return json(res, 200, { ok: true });
       }
     }
+    // ---- publishing queue -----------------------------------------------------------------
+    if (a === 'publish') {
+      if (id === 'platforms' && m === 'GET') {
+        const caps = publishCapabilities();
+        return json(res, 200, { platforms: Object.fromEntries(Object.entries(caps).map(([k, c]) => [k, { ...c, status: publishAdapter(k)?.status() || { configured: false, linked: false, account: null } }])) });
+      }
+      if (id === 'jobs' && !b) {
+        if (m === 'GET') {
+          const q = Object.fromEntries(url.searchParams);
+          return json(res, 200, { jobs: Q.J.listJobs({ projectId: q.project, platform: q.platform, status: q.status, accountId: q.account }).map(Q.J.publicJob) });
+        }
+        if (m === 'POST') {
+          const body = await readJson(req);
+          if (!P.getProject(String(body.projectId || ''))) return json(res, 404, { error: 'project not found' });
+          const r = Q.createJobs({ projectId: body.projectId, targets: body.platforms ?? body.platform, metadata: body.metadata || {}, scheduledAt: body.scheduledAt, mode: body.mode === 'review' ? 'review' : 'manual', allowDuplicate: body.allowDuplicate === true, onInvalid: body.mode === 'review' ? 'keep' : 'reject' });
+          return json(res, r.jobs.length ? 201 : 409, { jobs: r.jobs.map(Q.J.publicJob), refused: r.refused });
+        }
+      }
+      if (id === 'jobs' && b) {
+        const job = Q.J.getJob(b);
+        if (!job) return json(res, 404, { error: 'publishing job not found' });
+        if (!stage && m === 'GET') return json(res, 200, Q.J.publicJob(job));
+        if (!stage && m === 'PATCH') return json(res, 200, Q.updateJob(b, await readJson(req)));
+        if (m === 'POST' && stage === 'cancel') return json(res, 200, await Q.cancelJob(b));
+        if (m === 'POST' && stage === 'retry') return json(res, 200, Q.retryJob(b));
+        if (m === 'POST' && stage === 'approve') return json(res, 200, Q.approveJob(b, await readJson(req)));
+        if (m === 'POST' && stage === 'reject') return json(res, 200, Q.rejectJob(b));
+        if (m === 'POST' && stage === 'duplicate') return json(res, 201, Q.duplicateJob(b));
+      }
+    }
     if (a === 'youtube') {
-      if (m === 'GET') return json(res, 200, youtubeStatus());
-      if (m === 'DELETE') { await unlinkYoutube(); return json(res, 200, youtubeStatus()); }
+      if (!id && m === 'GET') return json(res, 200, youtubeStatus());
+      if (!id && m === 'DELETE') { await unlinkYoutube(); return json(res, 200, youtubeStatus()); } // every channel
+      // one channel: DELETE /api/youtube/channels/<id> · POST /api/youtube/channels/<id>/default
+      if (id === 'channels' && b && /^[\w-]{1,64}$/.test(b)) {
+        if (!stage && m === 'DELETE') { await unlinkYoutube(b); return json(res, 200, youtubeStatus()); }
+        if (stage === 'default' && m === 'POST') return json(res, 200, setDefaultChannel(b));
+      }
     }
     if (a === 'icons' && id === 'licenses') return json(res, 200, iconLicenses());
     // ---- fonts -------------------------------------------------------------------------
@@ -286,17 +323,16 @@ async function route(req, res) {
         return json(res, 200, P.publicProject(p));
       }
       if (b === 'publish' && m === 'POST') {
-        if (stage === 'cancel') { P.cancelPublish(id); return json(res, 200, { ok: true }); }
+        if (stage === 'cancel') { await P.cancelPublish(id); return json(res, 200, { ok: true }); }
         const body = await readJson(req);
-        let early = null;
-        P.publishProject(id, body).catch((e) => { early = e; });
-        await new Promise((r) => setImmediate(r)); // validation errors reject synchronously
-        if (early) throw early;
-        return json(res, 202, { started: true });
+        await P.ensureThumbnails(id); // the chosen design goes up with the video
+        return json(res, 202, { started: true, ...P.publishProject(id, body) });
       }
       if (b === 'options' && m === 'PUT') {
         const body = await readJson(req);
-        if (typeof body.publish === 'boolean') P.setPublishOption(id, body.publish);
+        // one validated update: an explicit publishMode wins over the old publish switch, and a refused target saves nothing
+        const mode = body.publishMode !== undefined ? body.publishMode : typeof body.publish === 'boolean' ? (body.publish ? 'auto' : 'manual') : undefined;
+        if (mode !== undefined || body.publishTargets !== undefined) P.setPublishing(id, { mode, targets: body.publishTargets });
         return json(res, 200, P.publicProject(p));
       }
       // thumbnails: what thumb.html draws, (re)generate with an optional text, pick one
@@ -342,6 +378,8 @@ async function route(req, res) {
       let ok = true, msg;
       try { const ch = await finishAuth(Object.fromEntries(url.searchParams)); msg = `اتربطت قناة «${ch.title}» ✔`; }
       catch (e) { ok = false; msg = e.message; }
+      // the channel is linked either way; waking the jobs that wait for it is retried in the background if a write fails
+      if (ok) Q.wakeAccounts('youtube');
       const safe = String(msg).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       res.writeHead(ok ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(`<!DOCTYPE html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>YouTube</title>
@@ -384,7 +422,7 @@ const server = http.createServer(async (req, res) => {
   catch (e) {
     if (!res.headersSent) {
       if (e.status === 413) { res.setHeader('Connection', 'close'); res.on('finish', () => req.destroy()); } // answer first, then drop the oversized upload
-      json(res, e.status || 500, { error: redact(e.message) });
+      json(res, e.status || 500, { error: redact(e.message), ...(Array.isArray(e.errors) ? { errors: e.errors.map(redact) } : {}), ...(Array.isArray(e.refused) ? { refused: e.refused } : {}) });
     }
     else res.end();
     if (!e.status) slog('error', 'request failed', { method: req.method, path: req.url.split('?')[0], err: e, stack: e.stack?.split('\n').slice(0, 4).join(' | ') });
@@ -411,6 +449,7 @@ if (MAX_ENV.note) slog('warn', MAX_ENV.note);
 function applyMaxJobs() { EM.setMaxJobs(MAX_ENV.n ?? getSettings().render.maxJobs); }
 applyMaxJobs();
 server.listen(PORT, HOST, async () => {
+  P.startPublishing(); // resumes uploads interrupted by the last shutdown, starts scheduled jobs
   const ff = await checkFfmpeg();
   console.log(`Reel Studio v3 → http://${HOST}:${PORT}`);
   if (!ff) console.warn('⚠ ffmpeg not found in PATH (set FFMPEG_PATH) — rendering will fail.');
