@@ -514,7 +514,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
 .refstrip figcaption { font-size: 11.5px; color: var(--sec); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .refhead { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; } .refhead img { max-width: 200px; max-height: 120px; border-radius: 10px; }
 .lbl { display: block; font-size: 13px; color: var(--sec); margin-bottom: 4px; }
-.seg label:has(input:disabled) { opacity: .5; cursor: not-allowed; }
+.seg label:has(input:disabled) { cursor: not-allowed; } /* same text colour: the label must stay readable (a11y contrast) */
 .report .overall { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin: 10px 0; }
 .report .overall b { font-size: 34px; color: var(--accent); }
 .scores { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin-bottom: 10px; }
