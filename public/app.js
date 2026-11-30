@@ -7,6 +7,7 @@ import { mountFonts } from './views/fonts.js';
 import { mountVoice } from './views/voice.js';
 import { mountSkills } from './views/skills.js';
 import { mountDashboard } from './views/dashboard.js';
+import { mountStyles, fillStyleSelect, openProjectStyle } from './views/styles.js';
 
 const STAGES = ['script', 'voice', 'timing', 'storyboard', 'render'];
 const STAGE_AR = STAGE_LABEL;
@@ -14,13 +15,14 @@ let FONTS = [];
 let editor = null; // { pid, inst }
 
 // ---------- views (hash routing) ----------
-const VIEWS = { dashboard: (el) => mountDashboard(el, { openProject: (id) => { location.hash = '#/projects'; openProject(id); } }), library: (el) => mountLibrary(el), fonts: mountFonts, voice: mountVoice, skills: mountSkills };
+const VIEWS = { dashboard: (el) => mountDashboard(el, { openProject: (id) => { location.hash = '#/projects'; openProject(id); } }), library: (el) => mountLibrary(el), styles: mountStyles, fonts: mountFonts, voice: mountVoice, skills: mountSkills };
 async function route() {
   const v = (location.hash.match(/^#\/(\w+)/) || [])[1] || 'projects';
   const name = v in VIEWS || v === 'projects' ? v : 'projects';
   if (name !== 'projects' && editor) closeEditor();
   document.querySelectorAll('[data-view]').forEach((s) => { s.hidden = s.dataset.view !== name; });
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === name));
+  if (name === 'projects') refreshNewStyle(); // styles may have been created / renamed meanwhile
   if (VIEWS[name]) { const el = document.querySelector(`[data-view="${name}"]`); el.innerHTML = '<p class="hint">بيحمّل…</p>'; try { await VIEWS[name](el); } catch (e) { el.innerHTML = `<p class="err">${esc(e.message)}</p>`; } }
 }
 window.addEventListener('hashchange', route);
@@ -44,6 +46,10 @@ async function health() {
 function renderNewApprovals() {
   $('#newApprovals').innerHTML = STAGES.map((s) => `<label class="row"><input type="checkbox" data-appr="${s}" ${s === 'script' ? 'checked' : ''}> ${STAGE_AR[s]}</label>`).join('');
 }
+// channel style: "no style" / a saved style / create one; intensity only with a style
+async function refreshNewStyle() { await fillStyleSelect($('#newStyle'), $('#newStyle').value); syncNewIntensity(); }function syncNewIntensity() { const on = !!$('#newStyle').value && $('#newStyle').value !== '__new'; document.querySelectorAll('input[name=newIntensity]').forEach((r) => { r.disabled = !on; }); }
+$('#newStyle').addEventListener('change', () => { if ($('#newStyle').value === '__new') { $('#newStyle').value = ''; location.hash = '#/styles'; } syncNewIntensity(); });
+const newStyleOption = () => ($('#newStyle').value && $('#newStyle').value !== '__new' ? { profileId: $('#newStyle').value, intensity: $('input[name=newIntensity]:checked')?.value || 'balanced' } : null);
 document.querySelectorAll('input[name=voiceMode]').forEach((r) => r.addEventListener('change', () => {
   $('#voiceFile').hidden = $('input[name=voiceMode]:checked').value !== 'upload';
 }));
@@ -65,7 +71,7 @@ $('#newForm').addEventListener('submit', async (e) => {
     return;
   }
   try {
-    const p = await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: $('#topic').value, seconds: $('#seconds').value === 'auto' ? 'auto' : Number($('#seconds').value), approvals, voiceMode, autostart: voiceMode !== 'upload', options: { publish: !!$('#newPublish')?.checked, dialect: $('#dialect').value, research: $('#research').checked, platform: $('#newPlatform').value } }) });
+    const p = await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: $('#topic').value, seconds: $('#seconds').value === 'auto' ? 'auto' : Number($('#seconds').value), approvals, voiceMode, autostart: voiceMode !== 'upload', options: { publish: !!$('#newPublish')?.checked, dialect: $('#dialect').value, research: $('#research').checked, platform: $('#newPlatform').value, style: newStyleOption() } }) });
     if (voiceMode === 'upload') {
       await api(`/api/projects/${p.id}/upload`, { method: 'POST', body: file, headers: { 'Content-Type': file.type || 'audio/mpeg', 'X-Filename': encodeURIComponent(file.name) } });
       await api(`/api/projects/${p.id}/run`, { method: 'POST' });
@@ -262,6 +268,7 @@ function buildShell(p) {
         <div class="sub" id="psub"></div>
       </div>
       <div class="btns">
+        <button class="ghost small" id="btnStyle" title="أسلوب القناة وتقرير التطابق">🎨 الأسلوب</button>
         <button class="ghost small" data-pall="auto" title="كل المراحل تكمّل لوحدها">كله تلقائي</button>
         <button class="ghost small" data-pall="wait" title="كل مرحلة تستنى موافقتك">كله بموافقتي</button>
         <button id="btnDelete" class="ghost danger">حذف</button>
@@ -273,6 +280,7 @@ function buildShell(p) {
   graph?.destroy(); graph = null; // the old host is gone with the old markup
   document.querySelectorAll('[data-pall]').forEach((b) => b.addEventListener('click', () =>
     act(() => api(`/api/projects/${current.id}/approvals`, { method: 'PUT', body: JSON.stringify(Object.fromEntries(STAGES.map((s) => [s, b.dataset.pall]))) }))));
+  $('#btnStyle').addEventListener('click', () => openProjectStyle(current, { onChange: (np) => { if (current?.id === np.id) { current = np; render(); } } }));
   $('#btnDelete').addEventListener('click', async () => {
     if (!confirm('تحذف المشروع ده وكل ملفاته؟')) return;
     const pid = current.id;

@@ -17,6 +17,7 @@
   <a class="rail-i" href="#/dashboard" data-nav="dashboard" title="لوحة التحكم"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg><span>لوحة التحكم</span></a>
   <a class="rail-i" href="#/projects" data-nav="projects" title="المشاريع"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="12" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8.5 6.5c4 0 5 5.5 7 5.5M8.5 17.5c4 0 5-5.5 7-5.5"/></svg><span>المشاريع</span></a>
   <a class="rail-i" href="#/library" data-nav="library" title="المكتبة"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/></svg><span>المكتبة</span></a>
+  <a class="rail-i" href="#/styles" data-nav="styles" title="أسلوب القناة"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.6-.8 1.6-1.6 0-1.2-1-1.5-1-2.6 0-.9.7-1.6 1.6-1.6H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2z"/><circle cx="7.5" cy="11" r="1.2"/><circle cx="10.5" cy="7" r="1.2"/><circle cx="15" cy="7.5" r="1.2"/></svg><span>أسلوب القناة</span></a>
   <a class="rail-i" href="#/fonts" data-nav="fonts" title="الخطوط"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l6-16 6 16M6.5 14h7"/><path d="M17 20v-6a2.5 2.5 0 0 1 5 0v6"/></svg><span>الخطوط</span></a>
   <a class="rail-i" href="#/voice" data-nav="voice" title="الصوت واللغة"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg><span>الصوت واللغة</span></a>
   <a class="rail-i" href="#/skills" data-nav="skills" title="المهارات"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg><span>المهارات</span></a>
@@ -26,6 +27,7 @@
 
 <section class="view pad" data-view="dashboard" hidden></section>
 <section class="view pad" data-view="library" hidden></section>
+<section class="view pad" data-view="styles" hidden></section>
 <section class="view pad" data-view="fonts" hidden></section>
 <section class="view pad" data-view="voice" hidden></section>
 <section class="view pad" data-view="skills" hidden></section>
@@ -64,6 +66,16 @@
           <select id="newPlatform"><option value="youtube-shorts">YouTube Shorts</option><option value="tiktok">TikTok</option><option value="instagram-reels">Instagram Reels</option><option value="facebook-reels">Facebook Reels</option><option value="instagram-feed">Instagram منشور 4:5</option><option value="youtube">YouTube عرضي 16:9</option><option value="square">مربع X / LinkedIn</option></select>
         </label>
       </div>
+      <fieldset id="styleFieldset">
+        <legend>أسلوب القناة</legend>
+        <label>الأسلوب <select id="newStyle"><option value="">بدون أسلوب</option></select></label>
+        <div class="seg" role="radiogroup" aria-label="قوة الأسلوب" id="newIntensity">
+          <label><input type="radio" name="newIntensity" value="subtle" disabled> خفيف</label>
+          <label><input type="radio" name="newIntensity" value="balanced" checked disabled> متوسط</label>
+          <label><input type="radio" name="newIntensity" value="strong" disabled> قوي</label>
+        </div>
+        <div class="hint">الأسلوب بيغيّر طريقة العرض (الإيقاع، الانتقالات، الألوان، الكابشن، الحركة، الصوت) — مش المحتوى.</div>
+      </fieldset>
       <label class="row"><input type="checkbox" id="research" checked> بحث مبدئي قبل الكتابة (ملاحظات غير متحقق منها)</label>
       <fieldset id="voiceFieldset">
         <legend>الصوت</legend>
