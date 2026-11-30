@@ -14,4 +14,6 @@ try {
   parentPort.postMessage({ type: 'done', a });
 } catch (e) {
   parentPort.postMessage({ type: 'error', message: String(e?.message || e), status: e?.status || null });
+} finally {
+  parentPort.close(); // the terminal message is sent: let the thread exit (the cancel listener is no longer needed)
 }

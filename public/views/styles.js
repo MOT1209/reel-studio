@@ -39,7 +39,7 @@ function issueAr(i) {
   return noteAr(i.message);
 }
 const noteAr = (t) => (t ? (NOTE_AR.find(([re]) => re.test(t))?.[1] ?? t) : '');
-const STATUS = { none: 'ما اتحللش', queued: 'في الطابور', running: 'بيتحلل', done: 'اتحلل', failed: 'فشل', cancelled: 'اتلغى', interrupted: 'اتقطع' };
+const STATUS = { stale: 'الملف اتغيّر — حلّله تاني', none: 'ما اتحللش', queued: 'في الطابور', running: 'بيتحلل', done: 'اتحلل', failed: 'فشل', cancelled: 'اتلغى', interrupted: 'اتقطع' };
 const date = (s) => (s ? new Date(s).toLocaleDateString('ar-EG', { year: 'numeric', month: 'short', day: 'numeric' }) : '—');
 const sec = (x) => (x == null ? '—' : `${Number(x).toFixed(1)} ث`);
 const pctBar = (v, label) => `<div class="cf"><span>${esc(label)}</span><div class="bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round((v ?? 0) * 100)}" aria-label="${esc(label)}"><i style="width:${Math.round((v ?? 0) * 100)}%"></i></div><b>${v == null ? '—' : Math.round(v * 100) + '%'}</b></div>`;
@@ -62,7 +62,7 @@ export async function mountStyles(el) {
     <div class="panel">
       <h3>الفيديوهات المرجعية</h3>
       <div class="tools wrap">
-        <label class="btnlink filebtn">⬆ رفع فيديوهات<input type="file" id="sfFiles" accept="video/*" multiple hidden></label>
+        <label class="btnlink filebtn">⬆ رفع فيديوهات<input type="file" id="sfFiles" class="vh" accept="video/*" multiple></label>
         <label class="row"><input type="checkbox" id="sfRights"> الفيديوهات دي بتاعتي أو معايا إذن أحللها</label>
         <span class="hint" id="sfUpMsg" role="status" aria-live="polite"></span>
       </div>
@@ -72,7 +72,7 @@ export async function mountStyles(el) {
       <h3>الأساليب</h3>
       <div class="tools wrap">
         <button class="primary" id="sfNew">+ أسلوب جديد</button>
-        <label class="btnlink filebtn">استيراد أسلوب<input type="file" id="sfImport" accept="application/json,.json" hidden></label>
+        <label class="btnlink filebtn">استيراد أسلوب<input type="file" id="sfImport" class="vh" accept="application/json,.json"></label>
       </div>
       <div id="sfProfiles" class="stylegrid" aria-busy="true"><p class="hint">بيحمّل…</p></div>
     </div>`;
@@ -142,7 +142,7 @@ export async function mountStyles(el) {
 }
 
 function refCard(r) {
-  const a = r.analysis || {}, st = r.analyzing && a.status !== 'running' ? 'queued' : a.status;
+  const a = r.analysis || {}, st = r.analyzing && a.status !== 'running' ? 'queued' : r.stale ? 'stale' : a.status;
   const busy = st === 'running' || st === 'queued';
   return `<div class="refcard" data-ref="${esc(r.id)}">
     <div class="thumb">${r.thumb ? `<img src="/api/styles/refs/${esc(r.id)}/thumb" alt="" loading="lazy">` : '<span>🎞</span>'}</div>
@@ -344,7 +344,7 @@ export async function openProjectStyle(project, { onChange = () => {} } = {}) {
       if (res) { project = res.project || project; onChange(project); showReport(); } else { b.disabled = false; b.textContent = `أعد توليد مشهد ${k + 1}`; }
     }));
     $$('[data-int]', out).forEach((b) => b.addEventListener('click', () => $('#psInt input:checked', m.el)?.focus()));
-    $('#psAccept', out).addEventListener('click', async () => { const p = await act(() => api(`/api/projects/${project.id}/style/accept`, { method: 'POST' }), 'اتقبلت النتيجة'); if (p) { project = p; onChange(p); $('#psAccept', out).textContent = 'اتقبل ✔'; } });
+    $('#psAccept', out).addEventListener('click', async () => { const p = await act(() => api(`/api/projects/${project.id}/style/accept`, { method: 'POST', body: JSON.stringify({ reportId: r.reportId }) }), 'اتقبلت النتيجة'); if (p) { project = p; onChange(p); $('#psAccept', out).textContent = 'اتقبل ✔'; } });
   }
   if (cur && project.storyboard) showReport();
 }

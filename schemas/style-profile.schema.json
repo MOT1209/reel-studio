@@ -122,7 +122,7 @@
       "type": "object", "additionalProperties": false,
       "properties": { "editing": { "$ref": "#/definitions/conf" }, "transitions": { "$ref": "#/definitions/conf" }, "camera": { "$ref": "#/definitions/conf" }, "visual": { "$ref": "#/definitions/conf" }, "typography": { "$ref": "#/definitions/conf" }, "captions": { "$ref": "#/definitions/conf" }, "audio": { "$ref": "#/definitions/conf" } }
     },
-    "manual": { "type": "array", "maxItems": 200, "items": { "type": "string", "maxLength": 80 }, "description": "paths the user corrected by hand; a rebuild from the references keeps them" },
+    "manual": { "type": "array", "maxItems": 200, "items": { "type": "string", "maxLength": 80, "pattern": "^(visual|editing|typography|audio)([.][A-Za-z0-9_]+)*$" }, "description": "paths the user corrected by hand; a rebuild from the references keeps them" },
     "analyzer": { "type": "object", "additionalProperties": false, "properties": { "version": { "type": "integer" }, "refs": { "type": "integer" } } },
     "createdAt": { "type": "string" },
     "updatedAt": { "type": "string" }

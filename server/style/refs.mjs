@@ -64,7 +64,13 @@ export function streamRefToTemp(req, limit = REF_LIMIT) {
     const out = fs.createWriteStream(tmp, { mode: 0o600 });
     const hash = crypto.createHash('sha256');
     let size = 0, failed = false;
-    const fail = (e) => { if (failed) return; failed = true; req.unpipe(out); req.pause(); out.destroy(); fs.rmSync(tmp, { force: true }); reject(e); };
+    // the temp file is removed once its descriptor is closed (destroy() does not wait); never throws from a handler
+    const fail = (e) => {
+      if (failed) return; failed = true;
+      req.unpipe(out); req.pause();
+      const cleanup = () => { try { fs.rmSync(tmp, { force: true }); } catch { /* removed at the next start-up */ } reject(e); };
+      if (out.closed) cleanup(); else { out.once('close', cleanup); out.destroy(); }
+    };
     req.on('data', (c) => { size += c.length; hash.update(c); if (size > limit) fail(err(413, `الفيديو أكبر من ${Math.round(limit / 1048576)}MB`)); });
     req.on('error', fail);
     // a client that goes away mid-upload: the partial file is removed now, not at the next start-up

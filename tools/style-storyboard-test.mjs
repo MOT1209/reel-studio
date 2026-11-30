@@ -134,6 +134,10 @@ await test('changing the style of a finished storyboard keeps its content and re
   assert.deepEqual(count(transitionsOf(p)), { fade: p.storyboard.scenes.length - 1 });
   assert.equal(p.style.profileId, SLOW.id); assert.equal(p.edit.transition, 'fade');
   assert.equal(p.stages.render.status, 'idle', 'the render is reset');
+  // a low-density style trims items only while a storyboard is generated — never on an existing one
+  const low = await api(`/api/projects/${id}/style`, { method: 'PUT', body: JSON.stringify({ profileId: TEXTY.id, intensity: 'strong' }) });
+  assert.deepEqual(low.storyboard.scenes.map((s) => s.items), before.storyboard.scenes.map((s) => s.items), 'scene items kept');
+  await api(`/api/projects/${id}/style`, { method: 'PUT', body: JSON.stringify({ profileId: SLOW.id, intensity: 'strong' }) });
 });
 await test('a value the user set by hand survives a style change; removing the style restores the defaults', async () => {
   const id = P.balanced.id;

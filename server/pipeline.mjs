@@ -356,6 +356,16 @@ export async function setProjectStyle(id, body = {}) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
   p.options.style = ST.cleanStyleOption(body);
+  // the first storyboard is being generated with the previous style (its plan was taken when the stage started):
+  // that run is stopped and the storyboard stage starts again, so the result always follows the style now selected
+  if (!p.storyboard && p.stages.storyboard?.status === 'running') {
+    await stopForEdit(p, 'style change during the storyboard');
+    resetFrom(p, 'storyboard');
+    log(p, 'storyboard', ST.planFor(p).plan ? `style → «${ST.planFor(p).plan.profileName}»: storyboard restarted` : 'style removed: storyboard restarted');
+    save(p);
+    startPipeline(id);
+    return publicProject(p);
+  }
   if (p.storyboard) {
     const { plan } = ST.planFor(p);
     await stopForEdit(p, 'style change');
@@ -395,25 +405,34 @@ export async function styleReport(id, { rendered = true } = {}) {
     const st = fs.statSync(video), key = `${st.size}-${Math.round(st.mtimeMs)}`;
     if (p.styleCheck?.key === key) A = p.styleCheck.digest;
     else {
-      if (!styleChecks.has(id)) styleChecks.set(id, (async () => analysisDigest(await analyzeInWorker(video, await probeVideo(video))))().finally(() => styleChecks.delete(id)));
-      A = await styleChecks.get(id);
-      p.styleCheck = { key, digest: A, at: new Date().toISOString() };
+      // in-flight measurements are shared per video FILE: a newer render never waits for (or stores) an older one's
+      const flight = `${id}:${key}`;
+      if (!styleChecks.has(flight)) styleChecks.set(flight, (async () => analysisDigest(await analyzeInWorker(video, await probeVideo(video))))().finally(() => styleChecks.delete(flight)));
+      A = await styleChecks.get(flight);
+      const now = fs.existsSync(video) ? fs.statSync(video) : null;
+      if (now && `${now.size}-${Math.round(now.mtimeMs)}` === key) p.styleCheck = { key, digest: A, at: new Date().toISOString() }; // still that file
     }
   }
   let rdTheme = null;
   try { rdTheme = renderData(p).theme; } catch {}
   const report = buildReport({ p, plan, profile: getProfile(plan.profileId), A, rdTheme });
-  p.styleReport = { at: report.at, overall: report.overall, rendered: report.rendered, groups: Object.fromEntries(Object.values(report.groups).map((g) => [g.id, g.score])) };
+  report.reportId = crypto.randomBytes(6).toString('hex');
+  p.styleReport = { id: report.reportId, at: report.at, overall: report.overall, rendered: report.rendered, groups: Object.fromEntries(Object.values(report.groups).map((g) => [g.id, g.score])) };
   save(p);
   return report;
 }
 
-/** The user accepts the result as it is (recorded with the score it had). A new style or intensity clears it. */
-export function acceptStyleReport(id) {
+/**
+ * The user accepts the result as it is (recorded with the score it had). A new style or intensity clears it.
+ * reportId: the report the user saw — if another report was made since (another tab), the acceptance is refused (409).
+ */
+export function acceptStyleReport(id, { reportId } = {}) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
   if (!p.style?.plan) throw httpError(409, 'المشروع ده مفيهوش أسلوب قناة');
-  p.style.accepted = { at: new Date().toISOString(), overall: p.styleReport?.overall ?? null, rendered: !!p.styleReport?.rendered };
+  if (!p.styleReport) throw httpError(409, 'اعمل تقرير التطابق الأول');
+  if (reportId && reportId !== p.styleReport.id) throw httpError(409, 'التقرير اتغيّر من ساعة ما فتحته — حدّث التقرير وبعدين اقبل');
+  p.style.accepted = { at: new Date().toISOString(), overall: p.styleReport.overall ?? null, rendered: !!p.styleReport.rendered, reportId: p.styleReport.id };
   log(p, 'render', `✓ style result accepted${p.style.accepted.overall != null ? ` (${p.style.accepted.overall}%)` : ''}`);
   save(p);
   return publicProject(p);

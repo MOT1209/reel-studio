@@ -202,6 +202,9 @@ function deepMerge(base, patch) {
   for (const [k, v] of Object.entries(patch)) out[k] = isObj(v) && isObj(base?.[k]) ? deepMerge(base[k], v) : v;
   return out;
 }
+/** Manual-override paths are measurement fields only (never references, ids, dates, analyzer…). */
+const MANUAL_PATH = /^(visual|editing|typography|audio)([.][A-Za-z0-9_]+)*$/;
+const cleanManual = (m) => (Array.isArray(m) ? [...new Set(m.filter((x) => typeof x === 'string' && x.length <= 80 && MANUAL_PATH.test(x)))].slice(0, 200) : []);
 const getPath = (o, p) => p.split('.').reduce((x, k) => (x == null ? undefined : x[k]), o);
 function setPath(o, p, v) { const ks = p.split('.'); let x = o; for (const k of ks.slice(0, -1)) { if (!isObj(x[k])) x[k] = {}; x = x[k]; } x[ks[ks.length - 1]] = v; }
 
@@ -245,7 +248,7 @@ export function rebuildProfile(id, { refIds } = {}) {
   const ids = Array.isArray(refIds) ? refIds : p.references.filter((r) => !r.external).map((r) => r.id);
   const items = analysesFor(ids);
   const fresh = { ...p, references: items.map(refEntry), ...aggregate(items), analyzer: { version: ANALYZER_VERSION, refs: items.length }, updatedAt: new Date().toISOString() };
-  for (const m of p.manual || []) { const v = getPath(p, m); if (v !== undefined) setPath(fresh, m, structuredClone(v)); }
+  for (const m of cleanManual(p.manual)) { const v = getPath(p, m); if (v !== undefined) setPath(fresh, m, structuredClone(v)); } // measured fields only
   return save(fresh);
 }
 
@@ -276,7 +279,7 @@ export function importProfile(body) {
   const p = {
     ...structuredClone(src), id: crypto.randomBytes(6).toString('hex'), createdAt: now, updatedAt: now,
     name: cleanText(src.name, 80), references: Array.isArray(src.references) ? src.references.slice(0, 50).map((r) => (isObj(r) ? { ...r, external: !R.getRef(r.id) } : r)) : [],
-    manual: Array.isArray(src.manual) ? src.manual : [],
+    manual: cleanManual(src.manual),
   };
   return save(p);
 }
