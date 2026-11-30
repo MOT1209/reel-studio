@@ -113,6 +113,7 @@ A multi-track timeline: **scenes · images/video · text overlays · captions ·
 - `data/logs/server.log` is JSON and secrets/tokens are redacted from it.
 - Uploads are validated by magic bytes (not the name), size-limited and streamed to disk; library images are downloaded only from the official stock hosts (no SSRF).
 - **Skills contain no code.** MCP is HTTP-only, every tool starts disabled, and arguments are checked against the tool's schema.
+- **Reel Studio as an MCP server** (`/mcp`, see [docs/MCP-SERVER.md](docs/MCP-SERVER.md)) is off by default and needs a bearer token (only its hash is stored). It has no publish or delete tool.
 
 ## Configuration
 
@@ -309,6 +310,7 @@ data/        projects · assets · fonts · skills · logs        (git-ignored)
 - `data/logs/server.log` بصيغة JSON والمفاتيح/التوكنات بتتشال منه.
 - الملفات المرفوعة بتتفحص من البايتات (مش الاسم)، وليها حد أقصى، وبتتكتب على الديسك مباشرة؛ صور المكتبات بتتحمّل من دومينات المكتبة الرسمية بس (مفيش SSRF).
 - **المهارات مفيهاش كود.** MCP عبر HTTP بس، وكل أداة بتبدأ ممنوعة، والمدخلات بتتراجع على الـ schema.
+- **Reel Studio كخادم MCP** (`/mcp`، شوف [docs/MCP-SERVER.md](docs/MCP-SERVER.md)) مقفول افتراضيًا ومحتاج توكن (بيتحفظ الـ hash بتاعه بس). مفيهوش أداة نشر ولا حذف.
 
 ## الإعدادات (متغيرات البيئة)
 
