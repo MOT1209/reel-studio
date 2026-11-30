@@ -72,13 +72,15 @@ export function effectiveEdit(e = {}) {
       sfxVolume: num(e.audio?.sfxVolume, 0, 1, s.audio.sfxVolume ?? 0.6),
       tracks: Array.isArray(e.audio?.tracks) ? e.audio.tracks : [],
       music: e.audio?.music && validAssetId(e.audio.music.asset) ? {
-        asset: e.audio.music.asset, volume: num(e.audio.music.volume, 0, 1, s.audio.musicVolume ?? 0.25),
+        asset: e.audio.music.asset, volume: num(e.audio.music.volume, 0, 1, e.style?.musicVolume ?? s.audio.musicVolume ?? 0.25),
         duck: e.audio.music.duck ?? s.audio.duck ?? true, fadeIn: num(e.audio.music.fadeIn, 0, 5, 1), fadeOut: num(e.audio.music.fadeOut, 0, 5, 1.5),
       } : null,
     },
     transition: TRANSITIONS.includes(e.transition) ? e.transition : 'push',
     typography: e.typography || {},
     overlays: Array.isArray(e.overlays) ? e.overlays : [],
+    // channel style fields the renderer reads (palette, motion, transition length) — set by server/style/apply.mjs
+    style: e.style && typeof e.style === 'object' ? e.style : null,
   };
 }
 function num(v, lo, hi, d) { const n = Number(v); return Number.isFinite(n) && v !== null && v !== '' ? Math.max(lo, Math.min(hi, n)) : d; }

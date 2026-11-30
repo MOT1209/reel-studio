@@ -1,0 +1,130 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://reel-studio.local/schemas/style-profile.schema.json",
+  "title": "Reel Studio channel style profile",
+  "description": "A channel's measured editing and visual style (server/style/profile.mjs builds it from reference analyses; the user may correct any value). It shapes presentation only — never a video's content.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "version", "references", "visual", "editing", "typography", "audio", "confidence", "manual", "createdAt", "updatedAt"],
+  "definitions": {
+    "hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+    "hexOrNull": { "anyOf": [{ "$ref": "#/definitions/hex" }, { "type": "null" }] },
+    "share": { "type": "number", "minimum": 0, "maximum": 1 },
+    "shareOrNull": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "numOrNull": { "type": ["number", "null"] },
+    "transition": { "enum": ["none", "fade", "slide", "rise", "zoom", "wipe", "push"] },
+    "place": { "enum": ["top", "center", "bottom", "left", "right", null] },
+    "weight": { "type": ["integer", "null"], "minimum": 100, "maximum": 1000 },
+    "conf": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+  },
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-f0-9]{12}$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "description": { "type": "string", "maxLength": 600 },
+    "version": { "const": 1 },
+    "status": { "enum": ["ready", "draft"] },
+    "references": {
+      "type": "array", "maxItems": 50,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "name"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-f0-9]{12}$" }, "name": { "type": "string", "maxLength": 120 },
+          "duration": { "$ref": "#/definitions/numOrNull" }, "aspect": { "type": ["string", "null"], "maxLength": 8 }, "external": { "type": "boolean" }
+        }
+      }
+    },
+    "visual": {
+      "type": "object", "additionalProperties": false, "required": ["colorPalette", "roles", "theme"],
+      "properties": {
+        "colorPalette": { "type": "array", "maxItems": 12, "items": { "type": "object", "additionalProperties": false, "required": ["hex", "share"], "properties": { "hex": { "$ref": "#/definitions/hex" }, "share": { "$ref": "#/definitions/share" } } } },
+        "roles": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "bg": { "$ref": "#/definitions/hex" }, "card": { "$ref": "#/definitions/hex" }, "elev": { "$ref": "#/definitions/hex" }, "text": { "$ref": "#/definitions/hex" }, "sec": { "$ref": "#/definitions/hex" }, "accent": { "$ref": "#/definitions/hex" }, "blue": { "$ref": "#/definitions/hex" }, "success": { "$ref": "#/definitions/hex" }, "warning": { "$ref": "#/definitions/hex" } }
+        },
+        "theme": { "enum": ["dark", "light"] },
+        "background": { "type": "object", "additionalProperties": false, "properties": { "hex": { "$ref": "#/definitions/hexOrNull" }, "type": { "enum": ["solid", "gradient", "footage", null] } } },
+        "composition": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "subjectPlacement": { "$ref": "#/definitions/place" }, "textPlacement": { "$ref": "#/definitions/place" },
+            "imageTextBalance": { "$ref": "#/definitions/shareOrNull" }, "contrast": { "$ref": "#/definitions/numOrNull" }, "brightness": { "$ref": "#/definitions/numOrNull" }, "saturation": { "$ref": "#/definitions/numOrNull" }
+          }
+        },
+        "mediaPreference": { "type": "object", "additionalProperties": false, "properties": { "fullscreen": { "$ref": "#/definitions/share" }, "card": { "$ref": "#/definitions/share" }, "text": { "$ref": "#/definitions/share" } } },
+        "visualDensity": { "type": "object", "additionalProperties": false, "properties": { "level": { "enum": ["low", "medium", "high"] }, "score": { "$ref": "#/definitions/share" }, "elements": { "$ref": "#/definitions/numOrNull" } } }
+      }
+    },
+    "editing": {
+      "type": "object", "additionalProperties": false, "required": ["averageShotDuration", "medianShotDuration", "transitionPreferences"],
+      "properties": {
+        "averageShotDuration": { "type": ["number", "null"], "minimum": 0.2, "maximum": 120 },
+        "medianShotDuration": { "type": ["number", "null"], "minimum": 0.2, "maximum": 120 },
+        "shotDurationDistribution": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "count": { "type": "integer", "minimum": 0 }, "p10": { "$ref": "#/definitions/numOrNull" }, "p25": { "$ref": "#/definitions/numOrNull" }, "p50": { "$ref": "#/definitions/numOrNull" }, "p75": { "$ref": "#/definitions/numOrNull" }, "p90": { "$ref": "#/definitions/numOrNull" },
+            "cv": { "$ref": "#/definitions/numOrNull" }, "short": { "$ref": "#/definitions/shareOrNull" }, "medium": { "$ref": "#/definitions/shareOrNull" }, "long": { "$ref": "#/definitions/shareOrNull" },
+            "samples": { "type": "array", "maxItems": 600, "items": { "type": "number", "minimum": 0, "maximum": 600 } }
+          }
+        },
+        "cutsPerMinute": { "$ref": "#/definitions/numOrNull" },
+        "editingPace": { "enum": ["very-fast", "fast", "medium", "slow", null] },
+        "rhythmVariation": { "$ref": "#/definitions/numOrNull" },
+        "transitionPreferences": { "type": "array", "maxItems": 7, "items": { "type": "object", "additionalProperties": false, "required": ["type", "share"], "properties": { "type": { "$ref": "#/definitions/transition" }, "share": { "$ref": "#/definitions/share" } } } },
+        "transitionDuration": { "type": ["number", "null"], "minimum": 0, "maximum": 3 },
+        "cameraMovement": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "staticShare": { "$ref": "#/definitions/shareOrNull" }, "zoomShare": { "$ref": "#/definitions/shareOrNull" }, "panShare": { "$ref": "#/definitions/shareOrNull" }, "kenBurnsShare": { "$ref": "#/definitions/shareOrNull" }, "otherShare": { "$ref": "#/definitions/shareOrNull" },
+            "zoomDirection": { "enum": ["in", "out", "none"] }, "panDirection": { "enum": ["left", "right", "up", "down", "mixed", "none"] },
+            "intensity": { "$ref": "#/definitions/share" }, "zoomRate": { "$ref": "#/definitions/numOrNull" }
+          }
+        }
+      }
+    },
+    "typography": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "fontFamily": { "type": ["string", "null"], "maxLength": 60, "description": "a font id from the font library — the analyzer never claims to identify the font; the user picks it" },
+        "titleFont": { "type": ["string", "null"], "maxLength": 60 },
+        "fontWeight": { "$ref": "#/definitions/weight" },
+        "titleStyle": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "properties": { "size": { "$ref": "#/definitions/numOrNull" }, "weight": { "$ref": "#/definitions/weight" }, "color": { "$ref": "#/definitions/hexOrNull" }, "position": { "$ref": "#/definitions/place" }, "boxed": { "type": "boolean" }, "boxColor": { "$ref": "#/definitions/hexOrNull" }, "animation": { "enum": ["rise", "fade", "pop", "words", "none", null] } }
+        },
+        "captionStyle": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "properties": {
+            "style": { "enum": ["boxed", "karaoke", "minimal", "outline"] }, "position": { "$ref": "#/definitions/place" }, "size": { "$ref": "#/definitions/numOrNull" }, "weight": { "$ref": "#/definitions/weight" },
+            "textColor": { "$ref": "#/definitions/hexOrNull" }, "highlightColor": { "$ref": "#/definitions/hexOrNull" }, "outline": { "type": "boolean" }, "boxed": { "type": "boolean" }, "boxColor": { "$ref": "#/definitions/hexOrNull" },
+            "highlight": { "type": "boolean" }, "lines": { "type": ["integer", "null"], "minimum": 1, "maximum": 4 }, "wordsPerCaption": { "$ref": "#/definitions/numOrNull" }, "captionSec": { "$ref": "#/definitions/numOrNull" },
+            "readingSpeed": { "$ref": "#/definitions/numOrNull" }, "animation": { "enum": ["animated", "static", null] }, "align": { "enum": ["center", "right", "left", null] }, "presence": { "$ref": "#/definitions/shareOrNull" }
+          }
+        }
+      }
+    },
+    "audio": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "properties": {
+        "voiceLevel": { "type": ["number", "null"], "minimum": -90, "maximum": 0 }, "musicLevel": { "type": ["number", "null"], "minimum": -90, "maximum": 0 },
+        "musicToVoiceDb": { "type": ["number", "null"], "minimum": -60, "maximum": 20 }, "hasMusic": { "type": "boolean" },
+        "soundEffectFrequency": { "type": ["number", "null"], "minimum": 0, "maximum": 600 }, "integratedLufs": { "$ref": "#/definitions/numOrNull" },
+        "audioStyle": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "silenceShare": { "$ref": "#/definitions/shareOrNull" }, "silencePerMinute": { "$ref": "#/definitions/numOrNull" }, "beatBpm": { "$ref": "#/definitions/numOrNull" }, "beatStrength": { "$ref": "#/definitions/numOrNull" },
+            "wordsPerSec": { "$ref": "#/definitions/numOrNull" }, "fadeIn": { "$ref": "#/definitions/numOrNull" }, "fadeOut": { "$ref": "#/definitions/numOrNull" }, "sfxAtCuts": { "$ref": "#/definitions/shareOrNull" }
+          }
+        }
+      }
+    },
+    "confidence": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "editing": { "$ref": "#/definitions/conf" }, "transitions": { "$ref": "#/definitions/conf" }, "camera": { "$ref": "#/definitions/conf" }, "visual": { "$ref": "#/definitions/conf" }, "typography": { "$ref": "#/definitions/conf" }, "captions": { "$ref": "#/definitions/conf" }, "audio": { "$ref": "#/definitions/conf" } }
+    },
+    "manual": { "type": "array", "maxItems": 200, "items": { "type": "string", "maxLength": 80 }, "description": "paths the user corrected by hand; a rebuild from the references keeps them" },
+    "analyzer": { "type": "object", "additionalProperties": false, "properties": { "version": { "type": "integer" }, "refs": { "type": "integer" } } },
+    "createdAt": { "type": "string" },
+    "updatedAt": { "type": "string" }
+  }
+}

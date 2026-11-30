@@ -23,6 +23,12 @@ import { getAsset } from './assets.mjs';
 import { keptSegments, outDuration, sequenceToSegments } from './timeline.mjs';
 import { PLATFORMS, durationCheck } from './platforms.mjs';
 import { notifyProject } from './webhooks.mjs';
+import * as ST from './style/project.mjs';
+import { styleEdit, releaseUserChanges } from './style/apply.mjs';
+import { buildReport, analysisDigest } from './style/validate.mjs';
+import { probeVideo } from './style/refs.mjs';
+import { analyzeInWorker } from './style/analyze.mjs';
+import { getProfile } from './style/profile.mjs';
 
 export const STAGES = ['script', 'voice', 'timing', 'storyboard', 'render'];
 const PROJECTS_DIR = path.join(DATA_DIR, 'projects');
@@ -62,7 +68,7 @@ function publicChapters(chs) {
 }
 
 export function publicProject(p) {
-  const { lastPreview, icons, chapters, ...rest } = p;
+  const { lastPreview, icons, chapters, styleCheck, ...rest } = p; // styleCheck: cached MP4 measurements (server only)
   return {
     ...rest, running: running.has(p.id) ? running.get(p.id).stage : null,
     publish: Q.projectSummary(p), publishing: Q.projectPublishing(p),
@@ -112,6 +118,7 @@ export function createProject({ topic, seconds = 30, approvals = {}, voiceMode =
       dialect: ['msa', 'levantine', 'gulf'].includes(options.dialect) ? options.dialect : 'egyptian', research: options.research !== false,
       chapters: options.chapters === true ? true : options.chapters === false ? false : 'auto',
       chapterSeconds: Number.isFinite(chapterSeconds) && chapterSeconds >= 5 && chapterSeconds <= 600 ? chapterSeconds : null,
+      style: ST.cleanStyleOption(options.style), // channel style profile + intensity (server/style/), or null
     },
     chapters: null,
     research: null,
@@ -340,6 +347,78 @@ export function setApprovals(id, approvals) {
   save(p);
 }
 
+/**
+ * Sets, changes or removes a project's channel style ({ profileId|null, intensity }). With a storyboard: scene
+ * CONTENT is kept; only the style's transitions are drawn again (restyleScenes: false keeps them too) and the
+ * renderer's style fields are re-applied (values the user set by hand win). The render is reset.
+ */
+export async function setProjectStyle(id, body = {}) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  p.options.style = ST.cleanStyleOption(body);
+  if (p.storyboard) {
+    const { plan } = ST.planFor(p);
+    await stopForEdit(p, 'style change');
+    if (plan && body.restyleScenes !== false) {
+      if (p.chapters?.length) {
+        for (const ch of p.chapters) if (ch.storyboard) { ch.storyboard = ST.styleStoryboard(ch.storyboard, plan, `${p.id}:${ch.id}`); assertStoryboard(ch.storyboard, { words: ch.words }); }
+        assembleProject(p);
+      } else {
+        p.storyboard = ST.styleStoryboard(p.storyboard, plan, p.id);
+        assertStoryboard(p.storyboard, { words: p.words });
+      }
+    }
+    ST.applyToProject(p, plan);
+    resetFrom(p, 'render');
+    log(p, 'storyboard', plan ? `style → «${plan.profileName}» (${plan.intensity})` : 'style removed — back to the app defaults');
+  }
+  save(p);
+  return publicProject(p);
+}
+
+/**
+ * Style consistency report (server/style/validate.mjs): the project vs the style it uses (the plan stored when the
+ * style was applied, so a later profile edit never moves the goalposts). With a finished render (rendered: true) the
+ * MP4 is measured by the reference analyzer in a worker; that digest is cached per video file. Read-only: nothing
+ * is regenerated.
+ */
+const styleChecks = new Map();
+export async function styleReport(id, { rendered = true } = {}) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  if (!p.style?.plan) throw httpError(409, 'المشروع ده مفيهوش أسلوب قناة — مفيش حاجة تتقارن');
+  if (!p.storyboard || !p.words?.length) throw httpError(409, 'storyboard is not ready');
+  const plan = p.style.plan;
+  let A = null;
+  const video = path.join(projectDir(id), 'video.mp4');
+  if (rendered && p.stages.render.status === 'done' && fs.existsSync(video)) {
+    const st = fs.statSync(video), key = `${st.size}-${Math.round(st.mtimeMs)}`;
+    if (p.styleCheck?.key === key) A = p.styleCheck.digest;
+    else {
+      if (!styleChecks.has(id)) styleChecks.set(id, (async () => analysisDigest(await analyzeInWorker(video, await probeVideo(video))))().finally(() => styleChecks.delete(id)));
+      A = await styleChecks.get(id);
+      p.styleCheck = { key, digest: A, at: new Date().toISOString() };
+    }
+  }
+  let rdTheme = null;
+  try { rdTheme = renderData(p).theme; } catch {}
+  const report = buildReport({ p, plan, profile: getProfile(plan.profileId), A, rdTheme });
+  p.styleReport = { at: report.at, overall: report.overall, rendered: report.rendered, groups: Object.fromEntries(Object.values(report.groups).map((g) => [g.id, g.score])) };
+  save(p);
+  return report;
+}
+
+/** The user accepts the result as it is (recorded with the score it had). A new style or intensity clears it. */
+export function acceptStyleReport(id) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  if (!p.style?.plan) throw httpError(409, 'المشروع ده مفيهوش أسلوب قناة');
+  p.style.accepted = { at: new Date().toISOString(), overall: p.styleReport?.overall ?? null, rendered: !!p.styleReport?.rendered };
+  log(p, 'render', `✓ style result accepted${p.style.accepted.overall != null ? ` (${p.style.accepted.overall}%)` : ''}`);
+  save(p);
+  return publicProject(p);
+}
+
 /** Manual edits. Editing a stage's output invalidates every later stage. */
 export async function editStage(id, stage, body) {
   const p = getProject(id);
@@ -489,7 +568,13 @@ export async function saveEdit(id, body) {
     if (words) p.words = words;
     if (sb) { p.storyboard = sb; p.storyboardFixes = fixes; p.icons = iconsFor(storyboardNouns(sb)); }
   }
-  if (edit) p.edit = { ...(p.edit || {}), ...edit };
+  if (edit) {
+    const prev = p.edit || {};
+    // style-owned values the user just changed become the user's; a new aspect re-sizes the style's captions
+    let next = releaseUserChanges(prev, { ...prev, ...edit });
+    if (p.style?.plan && effectiveEdit(next).export.aspect !== effectiveEdit(prev).export.aspect) next = styleEdit(next, p.style.plan, effectiveEdit(next).export.aspect);
+    p.edit = next;
+  }
   if (words || sb) { if (['idle', 'error'].includes(p.stages.storyboard.status)) p.stages.storyboard.status = 'done'; if (p.stages.timing.status !== 'done') p.stages.timing.status = 'done'; }
   if (words || sb || edit) resetFrom(p, 'render');
   log(p, 'render', `✎ editor: ${[words && 'timing', sb && 'scenes', edit && Object.keys(edit).join('/')].filter(Boolean).join(' + ')} changed${fixes.length ? ` (${fixes.length} auto-fixes)` : ''}`);
@@ -514,13 +599,15 @@ export async function regenerateScene(id, k, { hint = '' } = {}) {
   try {
     const sc = scenes[k];
     const to = k + 1 < scenes.length ? scenes[k + 1].at : p.words.length;
-    const msgs = sceneMessages({ title: p.script?.title || p.topic, words: p.words.slice(sc.at, to), scene: sc, prev: scenes[k - 1], next: scenes[k + 1], hint: String(hint || '').slice(0, 300) });
+    const { plan } = ST.planFor(p);
+    const msgs = sceneMessages({ title: p.script?.title || p.topic, words: p.words.slice(sc.at, to), scene: sc, prev: scenes[k - 1], next: scenes[k + 1], hint: String(hint || '').slice(0, 300), style: ST.constraintsFor(plan, p.voice?.duration || 30) });
     const r = await chatStream(getSettings(), msgs, { temperature: 0.8, maxTokens: 900 });
     let raw = extractJson(r.text);
     if (Array.isArray(raw?.scenes)) raw = raw.scenes[0];
     if (!raw || typeof raw !== 'object') throw httpError(502, 'the model did not return a scene');
     // the scene keeps its place in time and the media the user picked for it
     const next = { ...raw, at: sc.at, image: raw.template === 'photo' || sc.bg === 'full' ? sc.image : null, bg: sc.bg, imageOffset: sc.imageOffset };
+    if (plan) { next.transition = sc.transition ?? null; next.titleAnim = sc.titleAnim ?? null; } // the style's entrance stays with the scene
     if (k === 0) next.type = 'intro';
     const rep = repairStoryboard({ ...p.storyboard, scenes: scenes.map((s, i) => (i === k ? next : s)) }, p.words, { forceTemplate: p.options.forceTemplate });
     assertStoryboard(rep.storyboard, { words: p.words });
@@ -807,7 +894,9 @@ export function renderData(p, { chapter = null } = {}) {
   return {
     id: p.id, title: S.script?.title || p.topic, seriesTag: getSettings().seriesTag, duration: outDuration(segments), start, end, full, segments, fps: E.export.fps,
     music: E.audio.music && getAsset(E.audio.music.asset) ? { src: `/api/assets/${E.audio.music.asset}/file`, volume: E.audio.music.volume, voiceVolume: E.audio.voiceVolume } : null,
-    theme: { name: getSettings().look.theme, colors: resolvePalette(), grid: getSettings().look.grid !== false },
+    // a channel style replaces the palette (its theme and colours, blended by its intensity) — see server/style/apply.mjs
+    theme: E.style?.palette ? { name: E.style.theme || getSettings().look.theme, colors: { ...resolvePalette(), ...E.style.palette }, grid: getSettings().look.grid !== false } : { name: getSettings().look.theme, colors: resolvePalette(), grid: getSettings().look.grid !== false },
+    style: E.style ? { motion: E.style.motion, transitionSec: E.style.transitionSec, panDir: E.style.panDir, profileId: E.style.profileId, intensity: E.style.intensity } : null,
     layout: L, typography: typo, transition: E.transition,
     platform: E.export.platform ? { id: E.export.platform, ...PLATFORMS[E.export.platform], check: durationCheck(E.export.platform, outDuration(segments)) } : null,
     words: S.words.map(({ i, text, line, start: st, end: en }) => ({ i, text, line, start: st, end: en })),

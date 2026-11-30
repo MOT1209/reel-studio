@@ -479,6 +479,65 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
 .slist .sstate.running { color: var(--accent); } .slist .sstate.review { color: #8EA2FF; } .slist .sstate.error { color: var(--warning); } .slist .sstate.done { color: var(--success); }
 .sbadge { color: var(--accent); }
 
+/* ---------- channel style (public/views/styles.js) ---------- */
+.tools.wrap { align-items: center; }
+.filebtn { cursor: pointer; }
+.filebtn:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.refgrid, .stylegrid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); margin-top: 8px; }
+.stylegrid { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.refcard, .stylecard { display: flex; flex-direction: column; gap: 8px; background: var(--elev); border: 1px solid var(--line); border-radius: 14px; padding: 10px; min-width: 0; }
+.refcard .thumb, .stylecard .thumb { aspect-ratio: 16 / 9; border-radius: 10px; overflow: hidden; background: var(--bg); display: grid; place-items: center; font-size: 28px; }
+.refcard .thumb img, .stylecard .thumb img { width: 100%; height: 100%; object-fit: contain; }
+.stylecard .thumb span { width: 100%; height: 100%; }
+.refcard .meta, .stylecard .meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.refcard .meta b, .stylecard .meta b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stylecard .desc { margin: 2px 0; font-size: 13px; overflow-wrap: anywhere; }
+.refcard .tools, .stylecard .tools { margin: 0; }
+.st { font-size: 12.5px; color: var(--sec); }
+.st-done, .st-ready { color: var(--success); }
+.st-running, .st-queued { color: var(--accent); }
+.st-failed, .st-interrupted { color: var(--warning); }
+.sw { display: flex; gap: 4px; flex-wrap: wrap; margin: 4px 0; }
+.sw i { width: 22px; height: 22px; border-radius: 6px; border: 1px solid var(--line); }
+.cf { display: grid; grid-template-columns: 7.5em 1fr 3em; align-items: center; gap: 8px; font-size: 13px; margin: 4px 0; }
+.cf .bar { margin: 0; height: 6px; }
+.cf b { text-align: end; font-weight: 600; }
+.anal { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px 18px; margin: 8px 0 14px; }
+.anal section { background: var(--elev); border-radius: 12px; padding: 10px 12px; min-width: 0; }
+.anal h4 { margin: 0 0 6px; } .anal h5 { margin: 10px 0 4px; font-size: 13px; color: var(--sec); } .anal p { margin: 4px 0; }
+.dist { display: flex; gap: 6px; flex-wrap: wrap; }
+.dist span { display: flex; flex-direction: column; align-items: center; background: var(--card); border-radius: 8px; padding: 4px 8px; min-width: 52px; }
+.dist small { color: var(--sec); font-size: 11px; }
+.refstrip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; }
+.refstrip figure { margin: 0; flex: none; width: 120px; }
+.refstrip img, .refstrip span { width: 120px; height: 68px; object-fit: contain; background: var(--bg); border-radius: 8px; display: grid; place-items: center; }
+.refstrip figcaption { font-size: 11.5px; color: var(--sec); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.refhead { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; } .refhead img { max-width: 200px; max-height: 120px; border-radius: 10px; }
+.lbl { display: block; font-size: 13px; color: var(--sec); margin-bottom: 4px; }
+.seg label:has(input:disabled) { cursor: not-allowed; } /* same text colour: the label must stay readable (a11y contrast) */
+.report .overall { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin: 10px 0; }
+.report .overall b { font-size: 34px; color: var(--accent); }
+.scores { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin-bottom: 10px; }
+.score { background: var(--elev); border-radius: 12px; padding: 8px 10px; display: flex; flex-direction: column; }
+.score b { font-size: 22px; }
+.score span { font-size: 13px; color: var(--sec); }
+.tablewrap { overflow-x: auto; }
+.mtable { width: 100%; border-collapse: collapse; font-size: 13px; }
+.mtable th, .mtable td { text-align: start; padding: 5px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.basis { padding: 1px 6px; border-radius: 6px; background: var(--card); white-space: nowrap; }
+.b-measured { color: var(--success); } .b-config { color: var(--blue); } .b-estimate { color: var(--warning); }
+.issues { list-style: none; padding: 0; margin: 6px 0; display: flex; flex-direction: column; gap: 6px; }
+.issues li { background: var(--elev); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+.issues li.info { opacity: .8; }
+.issues .tools { margin: 0; }
+.ok { color: var(--success); }
+@media (max-width: 600px) {
+  .refgrid, .stylegrid { grid-template-columns: 1fr; }
+  .cf { grid-template-columns: 6em 1fr 2.6em; }
+  .report .overall b { font-size: 28px; }
+  dialog.modal .mbody { padding: 10px 12px 14px; }
+}
+@media (max-width: 600px) { #pfForm .two, .mbody:has(#psSel) .two { grid-template-columns: 1fr; } }
 .compat { margin: 8px 0; }
 .compat summary { cursor: pointer; }
 .compattable { width: 100%; border-collapse: collapse; margin-top: 6px; }

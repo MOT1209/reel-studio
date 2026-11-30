@@ -262,4 +262,5 @@ for (const [name, fn] of queue) {
   catch (e) { failed++; console.error(`  ✖ ${name}\n    ${e.message}`); }
 }
 console.log(`\n${n}/${queue.length} passed${failed ? `, ${failed} failed` : ''}`);
-process.exit(failed ? 1 : 0);
+// no process.exit(): exiting while test servers/sockets are still closing trips a libuv assertion on Windows (Node 24)
+process.exitCode = failed ? 1 : 0;

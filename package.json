@@ -47,7 +47,14 @@
     "test:arabic-video": "node tools/arabic-video-test.mjs",
     "test:a11y": "node tools/a11y-test.mjs",
     "test:perf": "node tools/perf-test.mjs",
-    "test:lowmem": "node tools/lowmem-test.mjs"
+    "test:lowmem": "node tools/lowmem-test.mjs",
+    "test:style": "node tools/style-test.mjs",
+    "test:style-storyboard": "node tools/style-storyboard-test.mjs",
+    "test:style-render": "node tools/style-render-test.mjs",
+    "test:style-validate": "node tools/style-validate-test.mjs",
+    "test:style-ui": "node tools/style-ui-test.mjs",
+    "test:style-perf": "node tools/style-perf-test.mjs",
+    "test:style-e2e": "node tools/style-e2e.mjs"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.546",

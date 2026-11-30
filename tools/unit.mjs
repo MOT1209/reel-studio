@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 process.env.RS_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-unit-'));
 const { ThinkStripper, stripThink } = await import('../server/apis.mjs');
@@ -323,7 +324,7 @@ test('render input gate: accepts a valid project; names every kind of broken inp
 
 test('the Remotion composition loads exactly the scripts render.html loads, in the same order', () => {
   // a script missing from remotion/Reel.jsx makes every Remotion render fail (it then falls back to the legacy engine)
-  const ROOT_ = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const ROOT_ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const html = fs.readFileSync(path.join(ROOT_, 'public', 'render.html'), 'utf8');
   const page = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
   const jsx = fs.readFileSync(path.join(ROOT_, 'remotion', 'Reel.jsx'), 'utf8');

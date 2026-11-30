@@ -106,6 +106,9 @@ export function cleanTypography(t = {}, ids = allFamilies().map((f) => f.id)) {
   if (['auto', 'rtl', 'ltr'].includes(t.direction)) o.direction = t.direction;
   if (['latin', 'arabic'].includes(t.digits)) o.digits = t.digits;
   if (typeof t.captions === 'boolean') o.captions = t.captions;
+  // caption colours (a channel style sets them; the renderer falls back to the theme / its own defaults)
+  for (const k of ['captionColor', 'highlightColor']) if (/^#[0-9a-fA-F]{6}$/.test(t[k] || '')) o[k] = t[k];
+  if (['rise', 'fade', 'pop', 'words', 'none'].includes(t.titleAnim)) o.titleAnim = t.titleAnim;
   return o;
 }
 export function typographyFor(projectEdit) {

@@ -17,7 +17,8 @@
   const CARD = { x: 36, y: 232, w: 648, h: 684, r: 30 };
   const BAR = 56; // card top bar (chip + counter)
   const SW = CARD.w, SH = CARD.h - BAR; // stage size inside the card
-  const TRANS = 0.42; // scene transition length
+  let TRANS = 0.42; // scene transition length (a channel style may set it: D.style.transitionSec)
+  let MOTION = 1, PANDIR = 1; // channel style: camera-motion strength (Ken Burns + push) and pan direction
   const FONT = 'ReelFont';
   const TYPE_LABEL = { intro: 'البداية', question: 'السؤال', concept: 'الفكرة', process: 'إزاي بيحصل', compare: 'مقارنة', stat: 'بالأرقام', recap: 'الخلاصة' };
   let TONE = {};
@@ -41,6 +42,8 @@
   const eInOut = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2);
   const eBack = (k) => { const c1 = 1.9, c3 = c1 + 1; return k <= 0 ? 0 : k >= 1 ? 1 : 1 + c3 * Math.pow(k - 1, 3) + c1 * Math.pow(k - 1, 2); };
   const frac = (x) => x - Math.floor(x);
+  /** readable text colour on top of a fill colour */
+  const onColor = (hex) => { const n = parseInt(hex.slice(1), 16); return (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255 > 0.6 ? '#111111' : '#FFFFFF'; };
   const hexA = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
   const isArabic = (s) => /[؀-ۿ]/.test(s);
   const toArDigits = (s) => String(s).replace(/[0-9]/g, (d) => String.fromCharCode(0x660 + Number(d)));
@@ -602,11 +605,11 @@
       ctx.save(); ctx.globalAlpha *= alpha; ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
       ctx.drawImage(img, sx, sy, sw, sh, x + (w - sw * sc2) / 2, y + (h - sh * sc2) / 2, sw * sc2, sh * sc2); ctx.restore(); return;
     }
-    const sc = Math.max(w / iw, h / ih) * (1 + 0.08 * k);
+    const sc = Math.max(w / iw, h / ih) * (1 + 0.08 * k * MOTION);
     const dw = iw * sc, dh = ih * sc;
     ctx.save(); ctx.globalAlpha *= alpha;
     ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
-    ctx.drawImage(img, x + (w - dw) / 2 - 12 * k, y + (h - dh) / 2 - 8 * k, dw, dh);
+    ctx.drawImage(img, x + (w - dw) / 2 - 12 * k * MOTION * PANDIR, y + (h - dh) / 2 - 8 * k * MOTION, dw, dh);
     ctx.restore();
   }
   function mediaPlaceholder(x, y, w, h, label) {
@@ -807,15 +810,17 @@
       const tone = c.acc.get(p.i);
       const toneCol = tone && tone !== 'underline' ? TONE[tone] : null;
       let col;
-      if (style === 'minimal') col = toneCol || C.text;
-      else if (style === 'karaoke') col = !lit ? hexA(C.sec, 0.42) : active ? C.accent : toneCol || C.text;
-      else if (style === 'outline') col = active ? '#FFD23F' : toneCol || '#FFFFFF';
-      else col = !lit ? hexA(C.sec, 0.42) : toneCol || C.text;
+      // a channel style may set the caption colour and the colour of the spoken word (TYPO.captionColor/highlightColor)
+      const base = TYPO.captionColor || C.text;
+      if (style === 'minimal') col = toneCol || base;
+      else if (style === 'karaoke') col = !lit ? hexA(C.sec, 0.42) : active ? TYPO.highlightColor || C.accent : toneCol || base;
+      else if (style === 'outline') col = active ? TYPO.highlightColor || '#FFD23F' : toneCol || TYPO.captionColor || '#FFFFFF';
+      else col = !lit ? hexA(C.sec, 0.42) : active && TYPO.highlightColor ? onColor(TYPO.highlightColor) : toneCol || base;
       const pop = lit && style !== 'minimal' ? 1 + 0.1 * (1 - eOut(prog(t, w.start, 0.22))) : 1;
       if (active && style === 'boxed') {
         const a = eOut(prog(t, w.start, 0.08));
         ctx.save(); ctx.globalAlpha *= a;
-        rrect(p.x - 10, p.y - size * 0.62, p.w + 20, size * 1.24, 14); ctx.fillStyle = hexA(C.elev, 0.95); ctx.fill();
+        rrect(p.x - 10, p.y - size * 0.62, p.w + 20, size * 1.24, 14); ctx.fillStyle = hexA(TYPO.highlightColor || C.elev, 0.95); ctx.fill();
         ctx.restore();
       }
       ctx.save();
@@ -945,7 +950,7 @@
     if (style === 'fade') return { alpha, scale: 1, dx: 0 };
     if (style === 'zoom') return { alpha, scale: lerp(0.82, 1, kin) * lerp(1, 1.18, kout), dx: 0 };
     if (style === 'slide') return { alpha: Math.min(1, alpha * 1.6), scale: 1, dx: (1 - kin) * SW * 0.9 - kout * SW * 0.9 };
-    const push = 1 + 0.045 * eInOut(prog(t, sc.start, Math.max(1, sc.end - sc.start)));
+    const push = 1 + 0.045 * MOTION * eInOut(prog(t, sc.start, Math.max(1, sc.end - sc.start)));
     return { alpha, scale: push * lerp(0.94, 1, kin) * lerp(1, 1.08, kout), dx: (1 - kin) * 50 - kout * 50 }; // RTL: enter from the right
   }
   /**
@@ -1082,6 +1087,11 @@
     const L = D.layout || {};
     if (L.DW) { DW = L.DW; DH = L.DH; S = L.S; PLACE = L.place; TITLE = L.title; CAP = { scale: 1, ...L.caption }; }
     TYPO = { ...TYPO, ...(D.typography || {}) };
+    // channel style (server/style/apply.mjs): transition length and camera motion; absent → the defaults above
+    const ST = D.style || {};
+    TRANS = Number.isFinite(ST.transitionSec) ? Math.max(0.15, Math.min(0.9, ST.transitionSec)) : 0.42;
+    MOTION = Number.isFinite(ST.motion) ? Math.max(0, Math.min(3, ST.motion)) : 1;
+    PANDIR = ST.panDir === -1 ? -1 : 1;
     // platform safe zone: captions stay above the app's bottom UI and clear of its side buttons
     const sz = D.platform?.safe;
     if (sz && L.DW) {
