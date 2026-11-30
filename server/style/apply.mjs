@@ -19,6 +19,31 @@ const mixHex = (a, b, k) => X.hex(X.labToRgb(lab(a).map((v, i) => lerp(v, lab(b)
 /** Design height of the renderer's layout per aspect (server/edit.mjs layoutFor): caption sizes are in these units. */
 const DESIGN_H = { '9:16': 1280, '1:1': 720, '16:9': 720, '4:5': 900 };
 
+const BG_MAX_CHROMA = 22, BG_DARK_MAX_L = 22, BG_LIGHT_MIN_L = 84;
+/**
+ * Readability guard on a style palette. A measured background can be the colour of the channel's footage (a green
+ * field, a saturated test card) rather than a design background; behind diagrams and captions that is unreadable.
+ * The background is kept on its theme's side (dark ≤ L 22, light ≥ L 84) with limited saturation (it keeps its
+ * hue); cards follow it unless they are already a calm surface near it; text, secondary text and the accent keep a
+ * minimum lightness distance to it (Lab L: text ≥ 55, secondary ≥ 35, accent ≥ 20).
+ */
+export function readablePalette(pal, theme) {
+  const out = { ...pal }, paper = theme === 'paper', base = THEMES[theme] || THEMES.dark;
+  const [L0, a0, b0] = lab(out.bg);
+  const k = Math.hypot(a0, b0) > BG_MAX_CHROMA ? BG_MAX_CHROMA / Math.hypot(a0, b0) : 1;
+  const L = paper ? Math.max(L0, BG_LIGHT_MIN_L) : Math.min(L0, BG_DARK_MAX_L), A = a0 * k, B = b0 * k;
+  out.bg = X.hex(X.labToRgb([L, A, B]));
+  for (const [key, dl] of [['card', paper ? -4 : 7], ['elev', paper ? -9 : 13]]) {
+    const c = lab(out[key]);
+    if (Math.abs(c[0] - (L + dl)) > 12 || X.chroma(c) > BG_MAX_CHROMA + 8) out[key] = X.hex(X.labToRgb([X.clamp(L + dl, 0, 100), A, B]));
+  }
+  const far = (h, min) => Math.abs(lab(h)[0] - L) >= min;
+  if (!far(out.text, 55)) out.text = base.text;
+  if (!far(out.sec, 35)) out.sec = mixHex(out.text, out.bg, 0.45);
+  if (!far(out.accent, 20)) { const c = lab(out.accent); out.accent = X.hex(X.labToRgb([X.clamp(paper ? L - 35 : L + 45, 0, 100), c[1], c[2]])); }
+  return out;
+}
+
 /** The plan for one project. Pure: same profile + intensity → same plan. */
 export function stylePlan(profile, intensity = 'balanced') {
   const w = INTENSITIES[intensity] ?? INTENSITIES.balanced;
@@ -55,7 +80,7 @@ export function stylePlan(profile, intensity = 'balanced') {
   // ---- palette ----
   const theme = V.theme === 'light' ? 'paper' : 'dark';
   const baseCol = THEMES[theme];
-  const palette = Object.fromEntries(Object.keys(baseCol).map((k) => [k, V.roles?.[k] ? mixHex(baseCol[k], V.roles[k], w) : baseCol[k]]));
+  const palette = readablePalette(Object.fromEntries(Object.keys(baseCol).map((k) => [k, V.roles?.[k] ? mixHex(baseCol[k], V.roles[k], w) : baseCol[k]])), theme);
   // ---- typography (renderer units); "subtle" keeps the app's caption style and only nudges sizes/colours ----
   const cs = T.captionStyle;
   const families = new Set(allFamilies().map((f) => f.id));
@@ -162,6 +187,17 @@ export function styleEdit(prevEdit = {}, plan, aspect = '9:16') {
   if (mine('transition', prevEdit.transition)) { out.transition = R.transition; newOwned.push('transition'); }
   out.style = { profileId: plan.profileId, intensity: plan.intensity, theme: R.theme, palette: R.palette, transitionSec: R.transitionSec, motion: R.motion, panDir: R.panDir, musicVolume: R.musicVolume, owned: newOwned };
   return out;
+}
+
+/**
+ * After an editor save: a style-owned field whose value the user changed becomes the user's (dropped from `owned`),
+ * so a later re-application of the style (another aspect, another intensity) never overwrites a hand-made choice.
+ */
+export function releaseUserChanges(prevEdit = {}, nextEdit = {}) {
+  if (!nextEdit.style?.owned) return nextEdit;
+  const get = (e, k) => (k.startsWith('typography.') ? e.typography?.[k.slice(11)] : k === 'audio.sfxVolume' ? e.audio?.sfxVolume : k === 'audio.music.volume' ? e.audio?.music?.volume : e[k]);
+  const owned = nextEdit.style.owned.filter((k) => get(nextEdit, k) === get(prevEdit, k));
+  return owned.length === nextEdit.style.owned.length ? nextEdit : { ...nextEdit, style: { ...nextEdit.style, owned } };
 }
 
 /** Removes everything a style put into an edit (the project goes back to the app's defaults; user values stay). */

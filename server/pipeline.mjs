@@ -24,6 +24,7 @@ import { keptSegments, outDuration, sequenceToSegments } from './timeline.mjs';
 import { PLATFORMS, durationCheck } from './platforms.mjs';
 import { notifyProject } from './webhooks.mjs';
 import * as ST from './style/project.mjs';
+import { styleEdit, releaseUserChanges } from './style/apply.mjs';
 
 export const STAGES = ['script', 'voice', 'timing', 'storyboard', 'render'];
 const PROJECTS_DIR = path.join(DATA_DIR, 'projects');
@@ -520,7 +521,13 @@ export async function saveEdit(id, body) {
     if (words) p.words = words;
     if (sb) { p.storyboard = sb; p.storyboardFixes = fixes; p.icons = iconsFor(storyboardNouns(sb)); }
   }
-  if (edit) p.edit = { ...(p.edit || {}), ...edit };
+  if (edit) {
+    const prev = p.edit || {};
+    // style-owned values the user just changed become the user's; a new aspect re-sizes the style's captions
+    let next = releaseUserChanges(prev, { ...prev, ...edit });
+    if (p.style?.plan && effectiveEdit(next).export.aspect !== effectiveEdit(prev).export.aspect) next = styleEdit(next, p.style.plan, effectiveEdit(next).export.aspect);
+    p.edit = next;
+  }
   if (words || sb) { if (['idle', 'error'].includes(p.stages.storyboard.status)) p.stages.storyboard.status = 'done'; if (p.stages.timing.status !== 'done') p.stages.timing.status = 'done'; }
   if (words || sb || edit) resetFrom(p, 'render');
   log(p, 'render', `✎ editor: ${[words && 'timing', sb && 'scenes', edit && Object.keys(edit).join('/')].filter(Boolean).join(' + ')} changed${fixes.length ? ` (${fixes.length} auto-fixes)` : ''}`);

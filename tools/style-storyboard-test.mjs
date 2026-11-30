@@ -167,4 +167,7 @@ await test('regenerating one scene keeps the style constraints and the scene\'s 
 });
 
 console.log(`\n${n} style storyboard tests passed${failed ? `, ${failed} FAILED` : ''}`);
+// The server and the mock keep the event loop alive, so 'exit' would never fire: stop them here.
+procs.forEach((p) => { try { p.kill(); } catch {} });
+try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
 process.exitCode = failed ? 1 : 0;

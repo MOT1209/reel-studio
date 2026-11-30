@@ -48,7 +48,8 @@
     "test:perf": "node tools/perf-test.mjs",
     "test:lowmem": "node tools/lowmem-test.mjs",
     "test:style": "node tools/style-test.mjs",
-    "test:style-storyboard": "node tools/style-storyboard-test.mjs"
+    "test:style-storyboard": "node tools/style-storyboard-test.mjs",
+    "test:style-render": "node tools/style-render-test.mjs"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.546",
