@@ -24,6 +24,7 @@ import * as A from './assets.mjs';
 import * as PV from './providers.mjs';
 import * as SK from './skills.mjs';
 import * as MCP from './mcp.mjs';
+import * as MCPS from './mcp-server.mjs';
 import { PLATFORMS } from './platforms.mjs';
 import * as Q from './publish/queue.mjs';
 import { styleRoute, initStyles, shutdownStyles } from './style/routes.mjs';
@@ -97,6 +98,9 @@ async function route(req, res) {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const parts = url.pathname.split('/').filter(Boolean).map(safeDecode);
   const m = req.method;
+
+  // Reel Studio's own MCP endpoint (off by default; bearer token; see server/mcp-server.mjs)
+  if (parts.length === 1 && parts[0] === 'mcp') return await MCPS.mcpRoute(req, res, { port: PORT, allowedHosts: ALLOWED_HOSTS });
 
   if (parts[0] === 'api') {
     // CSRF guard: state-changing calls must come from this origin.
@@ -267,6 +271,13 @@ async function route(req, res) {
         const ctl = new AbortController(); res.on('close', () => { if (!res.writableFinished) ctl.abort(); }); // client went away
         return json(res, 200, await SK.runSkill(id, await readJson(req), { signal: ctl.signal }));
       }
+    }
+    // this app as an MCP server: on/off, access token (shown once), call log
+    if (a === 'mcp-server') {
+      if (!id && m === 'GET') return json(res, 200, { ...MCPS.status(PORT), calls: MCPS.callLog(50) });
+      if (!id && m === 'PUT') { const body = await readJson(req); if (typeof body?.enabled !== 'boolean') return json(res, 400, { error: 'enabled must be true or false' }); MCPS.setEnabled(body.enabled); return json(res, 200, MCPS.status(PORT)); }
+      if (id === 'token' && m === 'POST') return json(res, 201, { token: MCPS.newToken(), ...MCPS.status(PORT) });
+      if (id === 'token' && m === 'DELETE') { MCPS.revokeToken(); return json(res, 200, MCPS.status(PORT)); }
     }
     if (a === 'mcp') {
       if (!id && m === 'GET') return json(res, 200, { servers: MCP.listServers(), calls: MCP.callLog(50) });

@@ -4,7 +4,7 @@ import { $, $$, esc, api, act, toast, modal, diffHtml } from '../ui.js';
 const CAT_AR = { arabic: 'العربي', writing: 'كتابة', publish: 'نشر', quality: 'جودة', custom: 'مخصصة' };
 
 export async function mountSkills(el) {
-  const [{ skills, runs }, { servers, calls }] = await Promise.all([api('/api/skills'), api('/api/mcp')]);
+  const [{ skills, runs }, { servers, calls }, own] = await Promise.all([api('/api/skills'), api('/api/mcp'), api('/api/mcp-server')]);
   el.innerHTML = `
     <div class="panel">
       <div class="phead"><h3>المهارات</h3><div class="btns">
@@ -34,6 +34,15 @@ export async function mountSkills(el) {
             <td><button class="small" data-try="${esc(t.name)}" ${s.allowedTools.includes(t.name) ? '' : 'disabled'}>تجربة</button></td></tr>`).join('')}</tbody></table>` : '<p class="hint">دوس «مزامنة الأدوات».</p>'}
         </div>`).join('') : '<p class="hint">مفيش خوادم.</p>'}</div>
       <details><summary>سجل استدعاءات MCP (${calls.length})</summary><div class="log">${calls.map((c) => `${esc(c.ts.slice(5, 19).replace('T', ' '))} ${c.ok ? '✔' : '✖'} ${esc(c.server)}/${esc(c.tool)} (${esc(c.by)}) ${c.ms}ms — ${esc(c.out)}`).join('\n')}</div></details>
+    </div>
+    <div class="panel" id="ownMcp">
+      <div class="phead"><h3>Reel Studio كخادم MCP</h3><div class="btns"><label class="row"><input type="checkbox" id="osEn" ${own.enabled ? 'checked' : ''}> مفعّل</label></div></div>
+      <p class="hint">يخلّي وكيل ذكاء اصطناعي (زي Claude Code) يعمل مشاريع فيديو ويتابعها من برّه. شغّال على جهازك بس، ومحتاج توكن. <b>مفيش أداة نشر ولا حذف</b>: الفيديوهات اللي بتتعمل من هنا عمرها ما بتتنشر لوحدها.</p>
+      <p>الرابط: <code dir="ltr">${esc(own.url)}</code></p>
+      <p>${own.hasToken ? `التوكن: <code dir="ltr">rs_mcp_…${esc(own.tokenHint)}</code> <span class="hint">اتعمل ${esc((own.createdAt || '').slice(0, 16).replace('T', ' '))} · آخر استخدام ${own.lastUsedAt ? esc(own.lastUsedAt.slice(0, 16).replace('T', ' ')) : '—'}</span>` : '<span class="hint">مفيش توكن لسه.</span>'}
+        <button class="small" id="osTok">${own.hasToken ? 'توكن جديد' : 'إنشاء توكن'}</button> ${own.hasToken ? '<button class="small danger" id="osRev">إلغاء التوكن</button>' : ''}</p>
+      <details><summary>الأدوات (${own.tools.length})</summary><ul dir="ltr">${own.tools.map((t) => `<li><code>${esc(t.name)}</code> — ${esc(t.title)}${t.readOnly ? ' <span class="tag">read-only</span>' : ''}</li>`).join('')}</ul></details>
+      <details><summary>سجل الاستدعاءات (${own.calls.length})</summary><div class="log">${own.calls.map((c) => `${esc(c.ts.slice(5, 19).replace('T', ' '))} ${c.ok ? '✔' : '✖'} ${esc(c.tool)} ${c.ms}ms${c.out ? ' — ' + esc(c.out) : ''}`).join('\n')}</div></details>
     </div>`;
   const reload = () => mountSkills(el);
 
@@ -61,6 +70,17 @@ export async function mountSkills(el) {
       act(() => api(`/api/mcp/${id}/permissions`, { method: 'PUT', body: JSON.stringify({ allowedTools: allowed }) }), c.checked ? `اتسمح بـ ${c.dataset.allow}` : `اتمنع ${c.dataset.allow}`).then(reload);
     }));
     box.querySelectorAll('[data-try]').forEach((b) => b.addEventListener('click', () => tryTool(s, s.tools.find((t) => t.name === b.dataset.try))));
+  });
+  $('#osEn', el).addEventListener('change', (e) => act(() => api('/api/mcp-server', { method: 'PUT', body: JSON.stringify({ enabled: e.target.checked }) }), e.target.checked ? 'خادم MCP اشتغل' : 'خادم MCP اتقفل').then(reload));
+  $('#osRev', el)?.addEventListener('click', async () => { if (confirm('تلغي التوكن؟ أي وكيل بيستخدمه هيتوقف.')) { await act(() => api('/api/mcp-server/token', { method: 'DELETE' })); reload(); } });
+  $('#osTok', el).addEventListener('click', async () => {
+    if (own.hasToken && !confirm('التوكن القديم هيبطل يشتغل. تكمل؟')) return;
+    const r = await act(() => api('/api/mcp-server/token', { method: 'POST' }));
+    if (!r) return;
+    const cmd = `claude mcp add --transport http reel-studio ${r.url} --header "Authorization: Bearer ${r.token}"`;
+    const m = modal('توكن جديد', `<p class="warn">انسخه دلوقتي — مش هيظهر تاني.</p><pre class="out" dir="ltr">${esc(r.token)}</pre>
+      <p class="hint">لإضافته في Claude Code:</p><pre class="out" dir="ltr">${esc(cmd)}</pre><div class="tools"><button class="primary" id="tCopy">نسخ التوكن</button></div>`, { wide: true, onClose: reload });
+    $('#tCopy', m.el).addEventListener('click', () => (navigator.clipboard ? navigator.clipboard.writeText(r.token) : Promise.reject()).then(() => toast('اتنسخ'), () => toast('انسخه يدوي', 'bad')));
   });
   $('#mcNew', el).addEventListener('click', () => {
     const m = modal('إضافة خادم MCP', `<label>الاسم <input id="mName"></label><label>الرابط (Streamable HTTP) <input id="mUrl" dir="ltr" placeholder="https://example.com/mcp"></label>
