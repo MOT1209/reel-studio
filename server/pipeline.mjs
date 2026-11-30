@@ -25,6 +25,10 @@ import { PLATFORMS, durationCheck } from './platforms.mjs';
 import { notifyProject } from './webhooks.mjs';
 import * as ST from './style/project.mjs';
 import { styleEdit, releaseUserChanges } from './style/apply.mjs';
+import { buildReport, analysisDigest } from './style/validate.mjs';
+import { probeVideo } from './style/refs.mjs';
+import { analyzeInWorker } from './style/analyze.mjs';
+import { getProfile } from './style/profile.mjs';
 
 export const STAGES = ['script', 'voice', 'timing', 'storyboard', 'render'];
 const PROJECTS_DIR = path.join(DATA_DIR, 'projects');
@@ -64,7 +68,7 @@ function publicChapters(chs) {
 }
 
 export function publicProject(p) {
-  const { lastPreview, icons, chapters, ...rest } = p;
+  const { lastPreview, icons, chapters, styleCheck, ...rest } = p; // styleCheck: cached MP4 measurements (server only)
   return {
     ...rest, running: running.has(p.id) ? running.get(p.id).stage : null,
     publish: Q.projectSummary(p), publishing: Q.projectPublishing(p),
@@ -368,6 +372,49 @@ export async function setProjectStyle(id, body = {}) {
     resetFrom(p, 'render');
     log(p, 'storyboard', plan ? `style → «${plan.profileName}» (${plan.intensity})` : 'style removed — back to the app defaults');
   }
+  save(p);
+  return publicProject(p);
+}
+
+/**
+ * Style consistency report (server/style/validate.mjs): the project vs the style it uses (the plan stored when the
+ * style was applied, so a later profile edit never moves the goalposts). With a finished render (rendered: true) the
+ * MP4 is measured by the reference analyzer in a worker; that digest is cached per video file. Read-only: nothing
+ * is regenerated.
+ */
+const styleChecks = new Map();
+export async function styleReport(id, { rendered = true } = {}) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  if (!p.style?.plan) throw httpError(409, 'المشروع ده مفيهوش أسلوب قناة — مفيش حاجة تتقارن');
+  if (!p.storyboard || !p.words?.length) throw httpError(409, 'storyboard is not ready');
+  const plan = p.style.plan;
+  let A = null;
+  const video = path.join(projectDir(id), 'video.mp4');
+  if (rendered && p.stages.render.status === 'done' && fs.existsSync(video)) {
+    const st = fs.statSync(video), key = `${st.size}-${Math.round(st.mtimeMs)}`;
+    if (p.styleCheck?.key === key) A = p.styleCheck.digest;
+    else {
+      if (!styleChecks.has(id)) styleChecks.set(id, (async () => analysisDigest(await analyzeInWorker(video, await probeVideo(video))))().finally(() => styleChecks.delete(id)));
+      A = await styleChecks.get(id);
+      p.styleCheck = { key, digest: A, at: new Date().toISOString() };
+    }
+  }
+  let rdTheme = null;
+  try { rdTheme = renderData(p).theme; } catch {}
+  const report = buildReport({ p, plan, profile: getProfile(plan.profileId), A, rdTheme });
+  p.styleReport = { at: report.at, overall: report.overall, rendered: report.rendered, groups: Object.fromEntries(Object.values(report.groups).map((g) => [g.id, g.score])) };
+  save(p);
+  return report;
+}
+
+/** The user accepts the result as it is (recorded with the score it had). A new style or intensity clears it. */
+export function acceptStyleReport(id) {
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  if (!p.style?.plan) throw httpError(409, 'المشروع ده مفيهوش أسلوب قناة');
+  p.style.accepted = { at: new Date().toISOString(), overall: p.styleReport?.overall ?? null, rendered: !!p.styleReport?.rendered };
+  log(p, 'render', `✓ style result accepted${p.style.accepted.overall != null ? ` (${p.style.accepted.overall}%)` : ''}`);
   save(p);
   return publicProject(p);
 }
