@@ -365,7 +365,10 @@ export async function setProjectStyle(id, body = {}) {
     if (styleRestarts.has(id)) { save(p); return publicProject(p); }
     styleRestarts.add(id);
     try {
+      const cancelsBefore = cancels.get(id) || 0;
       await stopForEdit(p, 'style change during the storyboard');
+      // a cancel asked while the old run was stopping stays in effect: the style is kept, nothing is started
+      if ((cancels.get(id) || 0) !== cancelsBefore || deleted.has(id)) { save(p); return publicProject(p); }
       resetFrom(p, 'storyboard');
       const { plan: now } = ST.planFor(p);
       log(p, 'storyboard', now ? `style → «${now.profileName}»: storyboard restarted` : 'style removed: storyboard restarted');
