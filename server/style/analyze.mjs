@@ -352,6 +352,15 @@ export function startAnalysis(id, { force = false } = {}) {
   if (!fs.existsSync(R.refFile(r))) throw Object.assign(new Error('ملف المرجع مش موجود على الجهاز (اتمسح أو اتنقل)'), { status: 410 });
   if (jobs.has(id)) return { queued: true, ref: r };
   if (!force && r.analysis?.status === 'done' && r.analysis.key === keyOf(r) && fs.existsSync(analysisPath(id))) return { cached: true, ref: r };
+  // the same video uploaded again (same content hash) reuses the other reference's valid analysis
+  if (!force && r.sha256) {
+    const twin = R.listRefs().find((o) => o.id !== id && o.sha256 === r.sha256 && o.analysis?.status === 'done' && o.analysis.key === keyOf(o) && fs.existsSync(analysisPath(o.id)));
+    if (twin) {
+      fs.copyFileSync(analysisPath(twin.id), analysisPath(id));
+      setStatus(id, { status: 'done', progress: 1, error: null, key: keyOf(r), at: new Date().toISOString(), ms: 0, reusedFrom: twin.id });
+      return { cached: true, reused: twin.id, ref: R.getRef(id) };
+    }
+  }
   const ctrl = new AbortController();
   setStatus(id, { status: 'queued', progress: 0, error: null });
   const promise = (chain = chain.then(async () => {

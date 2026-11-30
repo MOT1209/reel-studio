@@ -56,17 +56,21 @@ export const refFile = (r) => path.join(REFS_DIR, r.id, r.file);
 export function saveRef(r) { writeFileAtomic(metaPath(r.id), JSON.stringify(r, null, 1)); return r; }
 
 /** Streams a request body to a temp file inside the refs folder (same volume → the final move is a rename). */
+const uploadHashes = new Map(); // temp upload → SHA-256 of its content (computed while it streams in)
 export function streamRefToTemp(req, limit = REF_LIMIT) {
   fs.mkdirSync(REFS_DIR, { recursive: true });
   const tmp = path.join(REFS_DIR, `.upload-${crypto.randomBytes(6).toString('hex')}`);
   return new Promise((resolve, reject) => {
     const out = fs.createWriteStream(tmp, { mode: 0o600 });
+    const hash = crypto.createHash('sha256');
     let size = 0, failed = false;
     const fail = (e) => { if (failed) return; failed = true; req.unpipe(out); req.pause(); out.destroy(); fs.rmSync(tmp, { force: true }); reject(e); };
-    req.on('data', (c) => { size += c.length; if (size > limit) fail(err(413, `الفيديو أكبر من ${Math.round(limit / 1048576)}MB`)); });
+    req.on('data', (c) => { size += c.length; hash.update(c); if (size > limit) fail(err(413, `الفيديو أكبر من ${Math.round(limit / 1048576)}MB`)); });
     req.on('error', fail);
+    // a client that goes away mid-upload: the partial file is removed now, not at the next start-up
+    req.on('close', () => { if (!req.complete) fail(err(400, 'الرفع اتقطع قبل ما يخلص')); });
     out.on('error', fail);
-    out.on('finish', () => { if (!failed) (size ? resolve(tmp) : fail(err(400, 'ملف فاضي'))); });
+    out.on('finish', () => { if (failed) return; if (!size) return fail(err(400, 'ملف فاضي')); uploadHashes.set(tmp, hash.digest('hex')); resolve(tmp); });
     req.pipe(out);
   });
 }
@@ -95,11 +99,11 @@ export async function addRef(tmpFile, { name, rights, notes = '' }) {
       const ref = {
         id, name: String(name || file).replace(/[\u0000-\u001f]/g, '').trim().slice(0, 120) || file, file, size: st.size, ...info, thumb,
         rights, notes: String(notes || '').slice(0, 300), createdAt: new Date().toISOString(),
-        fingerprint: fingerprintStat(st), analysis: { status: 'none', progress: 0, error: null, key: null, at: null },
+        fingerprint: fingerprintStat(st), sha256: uploadHashes.get(tmpFile) || null, analysis: { status: 'none', progress: 0, error: null, key: null, at: null },
       };
       return saveRef(ref);
     } catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
-  } finally { fs.rmSync(tmpFile, { force: true }); }
+  } finally { fs.rmSync(tmpFile, { force: true }); uploadHashes.delete(tmpFile); }
 }
 
 /** Size + mtime: cheap and enough to notice a replaced file (the analysis cache key adds the analyzer version). */
