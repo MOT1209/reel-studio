@@ -12,6 +12,7 @@ import { LENGTHS } from './text.mjs';
 import * as P from './pipeline.mjs';
 import * as EM from './engines/manager.mjs';
 import * as PR from './style/profile.mjs';
+import { projectPublishing } from './publish/queue.mjs';
 import { INTENSITIES } from './style/apply.mjs';
 
 const FILE = path.join(DATA_DIR, 'mcp-server.json');
@@ -53,6 +54,8 @@ const err = (status, message) => Object.assign(new Error(message), { status });
 const STAGE_ENUM = [...P.STAGES];
 const ID = { type: 'string', pattern: '^[A-Za-z0-9-]{1,40}$', description: 'Project id (from list_projects or create_project).' };
 const project = (id) => { const p = P.getProject(String(id)); if (!p) throw err(404, `project not found: ${id}`); return p; };
+/** A project that would publish on its own when its render finishes is driven only from the app, never from here. */
+const manualOnly = (p) => { if (projectPublishing(p).mode === 'auto') throw err(409, `project ${p.id} is set to publish automatically when rendered: run it from Reel Studio, or switch its publishing to manual or review first`); return p; };
 const fileUrl = (port, id, f) => `http://127.0.0.1:${port}/api/projects/${encodeURIComponent(id)}/files/${f}`;
 
 /** What an agent needs to follow a project, without the full storyboard/word timings. */
@@ -111,9 +114,9 @@ export const TOOLS = [
   },
   {
     name: 'run_project', title: 'Run / resume project', annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    description: 'Starts or resumes the pipeline of a project from its first unfinished stage.',
+    description: 'Starts or resumes the pipeline of a project from its first unfinished stage. Refused for projects set to publish automatically.',
     inputSchema: { type: 'object', properties: { projectId: ID }, required: ['projectId'], additionalProperties: false },
-    run: ({ projectId }, { port }) => { project(projectId); return { started: P.startPipeline(projectId), project: brief(project(projectId), port) }; },
+    run: ({ projectId }, { port }) => { manualOnly(project(projectId)); return { started: P.startPipeline(projectId), project: brief(project(projectId), port) }; },
   },
   {
     name: 'cancel_project', title: 'Stop project', annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
@@ -123,15 +126,15 @@ export const TOOLS = [
   },
   {
     name: 'approve_stage', title: 'Approve stage', annotations: { readOnlyHint: false, destructiveHint: false },
-    description: 'Approves a stage that is waiting for review, so the pipeline continues.',
+    description: 'Approves a stage that is waiting for review (get_project.waitingFor), so the pipeline continues. Refused for projects set to publish automatically.',
     inputSchema: { type: 'object', properties: { projectId: ID, stage: { enum: STAGE_ENUM } }, required: ['projectId', 'stage'], additionalProperties: false },
-    run: async ({ projectId, stage }, { port }) => { project(projectId); await P.approve(projectId, stage); return brief(project(projectId), port); },
+    run: async ({ projectId, stage }, { port }) => { manualOnly(project(projectId)); await P.approve(projectId, stage); return brief(project(projectId), port); },
   },
   {
     name: 'rerun_stage', title: 'Re-run stage', annotations: { readOnlyHint: false, destructiveHint: true },
-    description: 'Runs a stage again; the stages after it are redone too (their previous output is replaced).',
+    description: 'Runs a stage again; the stages after it are redone too (their previous output is replaced). Refused for projects set to publish automatically.',
     inputSchema: { type: 'object', properties: { projectId: ID, stage: { enum: STAGE_ENUM } }, required: ['projectId', 'stage'], additionalProperties: false },
-    run: async ({ projectId, stage }, { port }) => { project(projectId); await P.rerun(projectId, stage); return brief(project(projectId), port); },
+    run: async ({ projectId, stage }, { port }) => { manualOnly(project(projectId)); await P.rerun(projectId, stage); return brief(project(projectId), port); },
   },
   {
     name: 'list_style_profiles', title: 'List channel styles', annotations: { readOnlyHint: true },
@@ -184,9 +187,9 @@ function check(schema, v, at = 'arguments') {
     if (schema.items) v.forEach((x, i) => errs.push(...check(schema.items, x, `${at}[${i}]`)));
   }
   if (typeOf(v) === 'object' && schema.properties) {
-    for (const k of schema.required || []) if (!(k in v)) errs.push(`${at}.${k} is required`);
+    for (const k of schema.required || []) if (!Object.hasOwn(v, k)) errs.push(`${at}.${k} is required`);
     for (const [k, x] of Object.entries(v)) {
-      if (schema.properties[k]) errs.push(...check(schema.properties[k], x, `${at}.${k}`));
+      if (Object.hasOwn(schema.properties, k)) errs.push(...check(schema.properties[k], x, `${at}.${k}`));
       else if (schema.additionalProperties === false) errs.push(`${at}.${k} is not a known argument`);
     }
   }
@@ -204,11 +207,19 @@ export function callLog(n = 50) {
   try { return fs.readFileSync(CALLS, 'utf8').trim().split('\n').slice(-n).map((l) => JSON.parse(l)).reverse(); } catch { return []; }
 }
 
+/** One message → its response; an unexpected error answers that message only (a batch keeps its other responses). */
 async function handle(msg, ctx) {
+  try { return await dispatch(msg, ctx); }
+  catch (e) { slog('error', 'MCP request failed', { err: e }); return msg && typeof msg === 'object' && 'id' in msg ? rpcErr(msg.id, -32603, 'internal error') : null; }
+}
+
+async function dispatch(msg, ctx) {
   if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') return rpcErr(msg?.id, -32600, 'invalid request');
   const isNote = !('id' in msg);
-  const { id, method, params = {} } = msg;
-  if (isNote) return null; // notifications/initialized, notifications/cancelled: nothing to answer
+  const { id, method } = msg;
+  if (isNote) return null;
+  const params = msg.params ?? {};
+  if (typeof params !== 'object' || Array.isArray(params)) return rpcErr(id, -32602, 'params must be an object'); // notifications/initialized, notifications/cancelled: nothing to answer
   switch (method) {
     case 'initialize': {
       const asked = params.protocolVersion;
@@ -216,15 +227,17 @@ async function handle(msg, ctx) {
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'reel-studio', title: 'Reel Studio', version: VERSION },
-        instructions: 'Reel Studio makes Arabic short videos locally. create_project starts script → voice → timing → storyboard → render; poll get_project until stages.render.status is "done" (rendering takes minutes); when waitingFor names a stage, its output is ready for review and approve_stage continues. Nothing is ever published from here.',
+        instructions: 'Reel Studio makes Arabic short videos locally. create_project starts script → voice → timing → storyboard → render; poll get_project until stages.render.status is "done" (rendering takes minutes); when waitingFor names a stage, its output is ready for review and approve_stage continues. Nothing is ever published from here: projects set to publish automatically can only be run from the app.',
       } };
     }
     case 'ping': return { jsonrpc: '2.0', id, result: {} };
     case 'tools/list': return { jsonrpc: '2.0', id, result: { tools: TOOLS.map(publicTool) } };
     case 'tools/call': {
+      if (typeof params.name !== 'string') return rpcErr(id, -32602, 'params.name must be a tool name');
       const tool = BY_NAME.get(params.name);
       if (!tool) return rpcErr(id, -32602, `unknown tool: ${params.name}`);
       const args = params.arguments ?? {};
+      if (typeof args !== 'object' || Array.isArray(args)) return rpcErr(id, -32602, 'params.arguments must be an object');
       const t0 = Date.now();
       const bad = check(tool.inputSchema, args);
       if (bad.length) { logCall({ tool: tool.name, ok: false, ms: 0, out: bad[0] }); return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid arguments: ' + bad.join('; ') }] } }; }

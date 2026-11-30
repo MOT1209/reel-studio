@@ -83,6 +83,23 @@ await test('initialize negotiates the protocol version; notifications get 202; b
   assert.deepEqual(batch.body[0], { jsonrpc: '2.0', id: 7, result: {} });
   assert.equal(batch.body[1].error.code, -32601);
 });
+await test('malformed params get a JSON-RPC error for that message only; the rest of a batch is kept', async () => {
+  for (const params of [null, [], 'x', 5]) assert.equal((await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params })).body.error.code, -32602, JSON.stringify(params));
+  assert.equal((await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { arguments: {} } })).body.error.code, -32602, 'missing name');
+  assert.equal((await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_projects', arguments: [] } })).body.error.code, -32602, 'array arguments');
+  const before = (await call('list_projects', { limit: 200 })).structuredContent.projects.length;
+  const r = await mcp([
+    { jsonrpc: '2.0', id: 'a', method: 'tools/call', params: { name: 'create_project', arguments: { topic: 'دفعة', autostart: false } } },
+    { jsonrpc: '2.0', id: 'b', method: 'tools/call', params: null },
+    null,
+  ]);
+  assert.equal(r.status, 200);
+  const byId = Object.fromEntries(r.body.map((x) => [x.id, x]));
+  assert.ok(byId.a.result.structuredContent.id, 'the created project is reported');
+  assert.equal(byId.b.error.code, -32602);
+  assert.equal(r.body.length, 3, 'the invalid member gets its own error');
+  assert.equal((await call('list_projects', { limit: 200 })).structuredContent.projects.length, before + 1);
+});
 await test('tools/list: every tool has a schema and annotations; there is no publish or delete tool', async () => {
   const { tools } = (await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' })).body.result;
   assert.ok(tools.length >= 10);
@@ -98,6 +115,10 @@ await test('arguments are checked against the schema before anything runs', asyn
   assert.match(r3.content[0].text, /invalid format/);
   const r4 = await call('get_project', {});
   assert.match(r4.content[0].text, /projectId is required/);
+  for (const k of ['toString', 'constructor', '__proto__', 'hasOwnProperty']) {
+    const r = await mcp(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_project","arguments":{"topic":"x","autostart":false,"${k}":"unexpected"}}}`);
+    assert.equal(r.body.result.isError, true, k); assert.match(r.body.result.content[0].text, /not a known argument/, k);
+  }
   const unknown = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'publish_video', arguments: {} } });
   assert.equal(unknown.body.error.code, -32602);
 });
@@ -131,6 +152,22 @@ await test('pipeline over MCP: run → waits for approval → approve_stage cont
   const after = (await call('get_project', { projectId: c.id })).structuredContent;
   assert.ok(!after.running, JSON.stringify(after.running)); assert.equal(after.video, null);
   assert.equal(after.stages.storyboard.status, 'idle', 'nothing ran past the stage waiting for approval');
+});
+await test('projects set to publish automatically cannot be run, approved or re-run over MCP', async () => {
+  const p = (await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: 'نشر تلقائي', seconds: 30, autostart: false, options: { publish: true, publishMode: 'auto' } }) })).body;
+  assert.ok(p.id, JSON.stringify(p));
+  for (const [tool, args] of [['run_project', {}], ['approve_stage', { stage: 'render' }], ['rerun_stage', { stage: 'script' }]]) {
+    const r = await call(tool, { projectId: p.id, ...args });
+    assert.equal(r.isError, true, tool); assert.match(r.content[0].text, /publish automatically/, tool);
+  }
+  const after = (await call('get_project', { projectId: p.id })).structuredContent;
+  assert.equal(after.stages.script.status, 'idle', 'nothing ran');
+  const legacy = (await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: 'قديم', seconds: 30, autostart: false, options: { publish: true } }) })).body;
+  assert.match((await call('run_project', { projectId: legacy.id })).content[0].text, /publish automatically/, 'older projects with publish: true count as auto');
+  const review = (await api('/api/projects', { method: 'POST', body: JSON.stringify({ topic: 'مراجعة', seconds: 30, autostart: false, options: { publish: true, publishMode: 'review' } }) })).body;
+  const ok = await call('cancel_project', { projectId: review.id });
+  assert.ok(!ok.isError, 'other tools still work on any project');
+  assert.ok(!(await call('get_project', { projectId: p.id })).isError);
 });
 await test('read-only tools: style profiles and render queue', async () => {
   const s = await call('list_style_profiles');

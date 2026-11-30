@@ -32,10 +32,14 @@ their stages, approves them and reads the style report. Code: `server/mcp-server
 | Missing / wrong bearer token (constant-time compare of hashes) | 401 + `WWW-Authenticate` |
 | Browser `Origin` other than this app | 403 |
 | `Host` other than `127.0.0.1:<port>` / `localhost:<port>` (DNS rebinding) | 421 |
-| Tool arguments not matching the tool's schema (unknown keys too) | `isError`, nothing runs |
+| Tool arguments not matching the tool's schema (unknown keys too, inherited names like `toString` included) | `isError`, nothing runs |
+| `params` / `arguments` not an object, or no tool name | JSON-RPC error `-32602` for that message; the other messages of a batch are answered normally |
 
 There is **no publish, upload or delete tool**. Projects created over MCP are made with
 `publish: false, publishMode: 'manual'`: a video only leaves the machine when someone publishes it in the app.
+`run_project`, `approve_stage` and `rerun_stage` refuse a project set to **publish automatically** (`publishMode: 'auto'`,
+or an older project with `publish: true`), because finishing its render would publish it; such projects are run from the app.
+Projects in `review` mode are allowed: their publish jobs wait for someone to approve them in the app.
 Every call is logged to `data/logs/mcp-server-calls.jsonl` with tool, ok and duration; arguments are not logged.
 
 ## Tools
