@@ -9,7 +9,7 @@ import * as PR from './profile.mjs';
 const err = (status, message) => Object.assign(new Error(message), { status });
 
 /** Public view of a reference (no file paths). */
-export const publicRef = (r) => ({ ...r, analyzing: AN.isAnalyzing(r.id) });
+export const publicRef = (r) => ({ ...r, analyzing: AN.isAnalyzing(r.id), stale: r.analysis?.status === 'done' && !AN.isCurrent(r) });
 
 export async function styleRoute({ req, res, parts, m, json, readJson, sendFile, safeDecode }) {
   const [, , kind, id, action] = parts; // api / styles / kind / id / action
@@ -17,12 +17,12 @@ export async function styleRoute({ req, res, parts, m, json, readJson, sendFile,
     if (!id && m === 'GET') return json(res, 200, { refs: R.listRefs().map(publicRef), limitMb: Math.round(R.REF_LIMIT / 1048576), formats: R.REF_FORMATS });
     if (!id && m === 'POST') {
       const h = (k) => safeDecode(String(req.headers[k] || ''));
-      const rights = h('x-rights');
-      // refuse before anything reaches disk when the uploader did not state their rights
-      if (!R.RIGHTS.includes(rights)) throw err(400, 'لازم تأكد إن الفيديو بتاعك أو معاك إذن تحلله');
+      // every header is decoded (and a malformed one refused) before anything reaches disk
+      const meta = { rights: h('x-rights'), name: h('x-filename'), notes: h('x-notes'), analyze: h('x-analyze') !== 'false' };
+      if (!R.RIGHTS.includes(meta.rights)) throw err(400, 'لازم تأكد إن الفيديو بتاعك أو معاك إذن تحلله');
       const tmp = await R.streamRefToTemp(req);
-      const ref = await R.addRef(tmp, { name: h('x-filename'), rights, notes: h('x-notes') });
-      if (h('x-analyze') !== 'false') AN.startAnalysis(ref.id);
+      const ref = await R.addRef(tmp, { name: meta.name, rights: meta.rights, notes: meta.notes });
+      if (meta.analyze) AN.startAnalysis(ref.id);
       return json(res, 201, publicRef(R.getRef(ref.id)));
     }
     const r = R.getRef(id);

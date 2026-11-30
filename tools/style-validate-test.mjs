@@ -164,8 +164,13 @@ await test('rendered: the MP4 is measured (colour, captions, audio) and the resu
   assert.ok(Date.now() - t1 < Math.max(500, first / 3), 'second report from the cache');
   assert.equal(again.metrics.color.score, R.rendered.metrics.color.score);
   // accept
-  const acc = await api(`/api/projects/${p.id}/style/accept`, { method: 'POST' });
-  assert.equal(acc.style.accepted.overall, again.overall);
+  // the acceptance is bound to the report the user saw: a newer report (another tab) makes the old one stale
+  const newer = await report(p.id, false);
+  assert.equal((await raw(`/api/projects/${p.id}/style/accept`, { method: 'POST', body: JSON.stringify({ reportId: again.reportId }) })).status, 409, 'stale report refused');
+  const acc = await api(`/api/projects/${p.id}/style/accept`, { method: 'POST', body: JSON.stringify({ reportId: newer.reportId }) });
+  assert.equal(acc.style.accepted.reportId, newer.reportId);
+  assert.equal(acc.style.accepted.rendered, false, 'records the report that was accepted');
+  assert.equal(acc.style.accepted.overall, newer.overall);
   assert.equal(acc.styleCheck, undefined, 'the cached measurements stay on the server');
 });
 

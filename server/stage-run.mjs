@@ -268,7 +268,7 @@ export function makeStages(ctx) {
     }
     if (plan) {
       // transitions drawn from the style's distribution (in a per-video order), low-density item trimming
-      final.storyboard = ST.styleStoryboard(final.storyboard, plan, S === p ? p.id : `${p.id}:${S.id}`);
+      final.storyboard = ST.styleStoryboard(final.storyboard, plan, S === p ? p.id : `${p.id}:${S.id}`, undefined, { trim: true });
       const used = {}; for (const sc of final.storyboard.scenes.slice(1)) used[sc.transition] = (used[sc.transition] || 0) + 1;
       log(p, 'storyboard', `style «${plan.profileName}» (${plan.intensity}): target ${style.target} scenes, got ${final.storyboard.scenes.length} · transitions ${Object.entries(used).map(([k, v]) => `${k}×${v}`).join(' ') || '—'}`);
     }

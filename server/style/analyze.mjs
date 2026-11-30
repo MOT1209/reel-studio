@@ -13,9 +13,13 @@ import { writeFileAtomic } from '../settings.mjs';
 import * as R from './refs.mjs';
 import * as X from './features.mjs';
 
-export const ANALYZER_VERSION = 1;
+export const ANALYZER_VERSION = 2; // 2: palette samples over the whole timeline, bounded audio
 const THREADS = (() => { const v = Number(process.env.RS_ANALYZE_THREADS); return Number.isInteger(v) && v >= 1 && v <= 16 ? v : 2; })();
 const even = (x) => Math.max(2, Math.round(x / 2) * 2);
+const LAB_BUDGET = 40000; // palette samples kept per reference
+const MAX_PCM_SEC = 1800; // audio features from the first 30 min (≈ 58 MB of 16 kHz mono)
+/** No output from ffmpeg for this long → it is stuck: killed, and the analysis fails. RS_ANALYZE_STALL_MS. */
+const STALL_MS = (() => { const v = Number(process.env.RS_ANALYZE_STALL_MS); return Number.isFinite(v) && v >= 1000 ? v : 60000; })();
 export function frameSize(w, h, longest) { const k = longest / Math.max(w, h); return [even(w * k), even(h * k)]; }
 /** Adaptive sampling: dense pass ≤ 12 fps and ≤ ~4000 frames; sparse pass ≤ 2 fps and ≤ 90 frames. */
 export function samplingFor(duration) {
@@ -36,12 +40,16 @@ function decode(file, { w1, h1, w2, h2, fps1, fps2, hasAudio, signal, onDense, o
       '-map', '[o1]', '-f', 'rawvideo', 'pipe:1', '-map', '[o2]', '-f', 'rawvideo', 'pipe:3', ...(hasAudio ? ['-map', '[o3]', '-f', 's16le', 'pipe:4'] : [])];
     const p = trackChild(spawn(FFMPEG, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', hasAudio ? 'pipe' : 'ignore'] }));
     onChild(p.pid); // the parent thread can kill it if this worker is stuck
-    let err = '';
+    let err = '', lastOut = Date.now(), stalled = false;
+    // stall watchdog: ffmpeg that produces nothing (frames, audio or log) for STALL_MS is stuck → killed, analysis fails
+    const watch = setInterval(() => { if (Date.now() - lastOut > STALL_MS) { stalled = true; p.kill('SIGKILL'); } }, Math.min(5000, STALL_MS / 2));
+    watch.unref?.();
     // fixed-size frames assembled in one preallocated buffer (no growing concatenations)
     const sink = (stream, size, cb, { partial = false } = {}) => {
       const frame = Buffer.allocUnsafe(size);
       let fill = 0, dead = false;
       stream.on('data', (d) => {
+        lastOut = Date.now();
         let off = 0;
         while (off < d.length && !dead) {
           const n = Math.min(size - fill, d.length - off);
@@ -54,13 +62,15 @@ function decode(file, { w1, h1, w2, h2, fps1, fps2, hasAudio, signal, onDense, o
     sink(p.stdio[1], w1 * h1 * 3, onDense);
     sink(p.stdio[3], w2 * h2 * 3, onSparse);
     if (hasAudio) sink(p.stdio[4], 32000, onPcm, { partial: true }); // 1 s of audio per callback; the tail is kept
-    p.stderr.on('data', (d) => { err += d; if (err.length > 20000) err = err.slice(-8000); });
+    p.stderr.on('data', (d) => { lastOut = Date.now(); err += d; if (err.length > 20000) err = err.slice(-8000); });
     const onAbort = () => p.kill('SIGKILL');
     signal?.addEventListener('abort', onAbort, { once: true });
-    p.on('error', (e) => { signal?.removeEventListener('abort', onAbort); reject(new Error(`ffmpeg: ${e.message}`)); });
+    p.on('error', (e) => { clearInterval(watch); signal?.removeEventListener('abort', onAbort); reject(new Error(`ffmpeg: ${e.message}`)); });
     p.on('close', (code) => {
+      clearInterval(watch);
       signal?.removeEventListener('abort', onAbort);
       if (signal?.aborted) return reject(new Error('cancelled'));
+      if (stalled) return reject(Object.assign(new Error(`ffmpeg stopped making progress for ${Math.round(STALL_MS / 1000)} s — analysis stopped`), { status: 422 }));
       resolve({ code, err });
     });
   });
@@ -79,6 +89,7 @@ export async function analyzeFile(file, info, { signal, onProgress = () => {}, o
   const pos = Array.from({ length: 28 }, () => Math.floor(rand() * n1));
   const sparse = [];
   const pcmChunks = [];
+  let pcmSec = 0, labSeen = 0;
   let lastP = 0;
   const expected = Math.max(1, Math.floor(duration * fps1));
   const { code, err } = await decode(file, {
@@ -93,7 +104,13 @@ export async function analyzeFile(file, info, { signal, onProgress = () => {}, o
       if ((k + 1) * 64 > H.length) { const H2 = new Float32Array(H.length * 2); H2.set(H); H = H2; }
       H.set(X.hist64(fr, n1), k * 64);
       tiny.push(X.shrink(Y, w1, h1, tw, th));
-      if (labs.length < 40000) for (const p of pos) labs.push(X.rgbToLab([fr[p * 3], fr[p * 3 + 1], fr[p * 3 + 2]]));
+      // reservoir sampling: the palette budget (40 000 samples) is spread over the whole timeline, not its start
+      for (const p of pos) {
+        const c = () => X.rgbToLab([fr[p * 3], fr[p * 3 + 1], fr[p * 3 + 2]]);
+        if (labs.length < LAB_BUDGET) labs.push(c());
+        else { const j = Math.floor(rand() * ++labSeen); if (j < LAB_BUDGET) labs[j] = c(); }
+        if (labs.length < LAB_BUDGET) labSeen = labs.length;
+      }
       const pr = Math.min(0.9, (0.9 * (k + 1)) / expected);
       if (pr - lastP >= 0.02) { lastP = pr; onProgress(pr); }
     },
@@ -102,7 +119,8 @@ export async function analyzeFile(file, info, { signal, onProgress = () => {}, o
       const comp = X.composition(fr, w2, h2, lines);
       sparse.push({ t: sparse.length / fps2, lines, comp });
     },
-    onPcm: (chunk) => { pcmChunks.push(Buffer.from(chunk)); },
+    // 1 s of 16 kHz mono per chunk; only the first MAX_PCM_SEC are kept (memory stays bounded on very long videos)
+    onPcm: (chunk) => { if (pcmSec < MAX_PCM_SEC) { pcmChunks.push(Buffer.from(chunk)); pcmSec++; } },
   });
   if (code !== 0 && times.length < expected * 0.5) throw Object.assign(new Error(`ffmpeg couldn't decode the video (${err.trim().split('\n').slice(-2).join(' ').slice(0, 300)})`), { status: 422 });
   if (times.length < 3) throw Object.assign(new Error('الفيديو قصير جداً أو مفيهوش فريمات تتقري'), { status: 422 });
@@ -160,7 +178,8 @@ export async function analyzeFile(file, info, { signal, onProgress = () => {}, o
 
   // ---- colour ----
   const pal = X.palette(labs, { k: 8 });
-  const borderSamples = sparse.flatMap((s) => s.comp.border.samples).filter((_, k) => k % 2 === 0).slice(0, 20000).map(X.rgbToLab);
+  const allBorder = sparse.flatMap((s) => s.comp.border.samples).filter((_, k) => k % 2 === 0);
+  const borderSamples = (allBorder.length <= 20000 ? allBorder : Array.from({ length: 20000 }, (_, i) => allBorder[Math.floor((i * allBorder.length) / 20000)])).map(X.rgbToLab); // evenly over the timeline
   const bgPal = X.palette(borderSamples, { k: 3, mergeDE: 10 });
   const bg = bgPal[0] || pal[0];
   const layoutCount = { full: 0, card: 0, flat: 0 };
@@ -187,7 +206,8 @@ export async function analyzeFile(file, info, { signal, onProgress = () => {}, o
   if (hasAudio && pcmChunks.length) {
     const buf = Buffer.concat(pcmChunks);
     const pcm = new Int16Array(buf.buffer, buf.byteOffset, Math.floor(buf.length / 2));
-    audio = X.audioFeatures(pcm, { cuts: boundaries.map((b) => b.t) });
+    audio = X.audioFeatures(pcm, { cuts: boundaries.map((b) => b.t).filter((t) => t < MAX_PCM_SEC) });
+    if (audio) audio.analyzedSec = pcmSec; // < duration when the video is longer than MAX_PCM_SEC
     const I = /I:\s+(-?[\d.]+) LUFS/.exec(err), LRA = /LRA:\s+([\d.]+) LU/.exec(err);
     if (audio) { audio.integratedLufs = I ? Number(I[1]) : null; audio.loudnessRange = LRA ? Number(LRA[1]) : null; }
   }
@@ -313,7 +333,10 @@ export function analyzeInWorker(file, info, { signal, onProgress = () => {} } = 
     const onAbort = () => { w.postMessage('cancel'); const t = setTimeout(() => { killFf(); w.terminate(); }, 3000); t.unref?.(); };
     if (signal?.aborted) onAbort(); else signal?.addEventListener('abort', onAbort, { once: true });
     w.on('message', (m) => {
-      if (m.type === 'progress') onProgress(m.p);
+      if (m.type === 'progress') {
+        // a failing progress write (disk full…) ends this job, never the server
+        try { onProgress(m.p); } catch (e) { killFf(); w.terminate(); finish(reject, e); }
+      }
       else if (m.type === 'pid') pid = m.pid;
       else if (m.type === 'done') { pid = null; finish(resolve, m.a); }
       else if (m.type === 'error') finish(reject, Object.assign(new Error(signal?.aborted ? 'cancelled' : m.message), { status: m.status }));
@@ -330,9 +353,12 @@ const emit = (ref) => { for (const fn of listeners) { try { fn(ref); } catch {} 
 const analysisPath = (id) => path.join(R.refDir(id), 'analysis.json');
 const keyOf = (r) => `${R.currentFingerprint(r)}:v${ANALYZER_VERSION}`;
 
+/** True when the stored analysis belongs to the file on disk now (same fingerprint, same analyzer version). */
+export const isCurrent = (r) => !!r && r.analysis?.status === 'done' && r.analysis.key === keyOf(r);
+/** The stored analysis — only while it still describes the reference's current file (a replaced file is not used). */
 export function getAnalysis(id) {
   const r = R.getRef(id);
-  if (!r || r.analysis?.status !== 'done') return null;
+  if (!isCurrent(r)) return null;
   try { return JSON.parse(fs.readFileSync(analysisPath(id), 'utf8')); } catch { return null; }
 }
 
@@ -352,9 +378,11 @@ export function startAnalysis(id, { force = false } = {}) {
   if (!fs.existsSync(R.refFile(r))) throw Object.assign(new Error('ملف المرجع مش موجود على الجهاز (اتمسح أو اتنقل)'), { status: 410 });
   if (jobs.has(id)) return { queued: true, ref: r };
   if (!force && r.analysis?.status === 'done' && r.analysis.key === keyOf(r) && fs.existsSync(analysisPath(id))) return { cached: true, ref: r };
-  // the same video uploaded again (same content hash) reuses the other reference's valid analysis
-  if (!force && r.sha256) {
-    const twin = R.listRefs().find((o) => o.id !== id && o.sha256 === r.sha256 && o.analysis?.status === 'done' && o.analysis.key === keyOf(o) && fs.existsSync(analysisPath(o.id)));
+  // the same video uploaded again (same content hash) reuses the other reference's valid analysis. The upload hash
+  // only describes a file still unchanged since its upload (same fingerprint), on both sides.
+  const unchanged = (o) => !!o.sha256 && !!o.fingerprint && R.currentFingerprint(o) === o.fingerprint;
+  if (!force && unchanged(r)) {
+    const twin = R.listRefs().find((o) => o.id !== id && o.sha256 === r.sha256 && unchanged(o) && isCurrent(o) && fs.existsSync(analysisPath(o.id)));
     if (twin) {
       fs.copyFileSync(analysisPath(twin.id), analysisPath(id));
       setStatus(id, { status: 'done', progress: 1, error: null, key: keyOf(r), at: new Date().toISOString(), ms: 0, reusedFrom: twin.id });
@@ -364,9 +392,15 @@ export function startAnalysis(id, { force = false } = {}) {
   const ctrl = new AbortController();
   setStatus(id, { status: 'queued', progress: 0, error: null });
   const promise = (chain = chain.then(async () => {
-    if (ctrl.signal.aborted) return;
-    const ref = setStatus(id, { status: 'running', progress: 0, startedAt: new Date().toISOString() });
-    if (!ref) return;
+    // every exit path — cancelled while queued, reference deleted, failed status write — releases the job entry
+    try {
+      if (ctrl.signal.aborted) return;
+      const ref = setStatus(id, { status: 'running', progress: 0, startedAt: new Date().toISOString() });
+      if (!ref) return;
+      await runJob(ref);
+    } catch { /* runJob records its own failures */ } finally { jobs.delete(id); }
+  }).catch(() => {}));
+  async function runJob(ref) {
     let last = 0;
     try {
       const a = await analyzeInWorker(R.refFile(ref), ref, {
@@ -379,8 +413,8 @@ export function startAnalysis(id, { force = false } = {}) {
     } catch (e) {
       if (!R.getRef(id)) return;
       setStatus(id, ctrl.signal.aborted ? { status: 'cancelled', progress: 0, error: null } : { status: 'failed', progress: 0, error: String(e.message).slice(0, 400) });
-    } finally { jobs.delete(id); }
-  }).catch(() => {}));
+    }
+  }
   jobs.set(id, { ctrl, promise });
   return { queued: true, ref: R.getRef(id) };
 }

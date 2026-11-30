@@ -89,13 +89,16 @@ for (const s of SIZES) {
     const ref = await upload(s.file, `${s.id}.mp4`);
     s.ref = ref.id;
     const smp = sampler(srv.pid);
-    await sleep(400);
-    const t0 = Date.now();
-    await api(`/api/styles/refs/${ref.id}/analyze`, { method: 'POST', body: '{}' });
     const progressSeen = new Set();
-    const done = await until(`analysis ${s.id}`, async () => { const r = await refOf(ref.id); progressSeen.add(r.analysis.progress); if (r.analysis.status === 'failed') throw new Error(r.analysis.error); return r.analysis.status === 'done' ? r : null; });
-    const wall = Date.now() - t0;
-    await sleep(400); await smp.stop();
+    let t0, done, wall;
+    try { // the sampler is stopped on every path (a failed analysis must not leave PowerShell / timers running)
+      await sleep(400);
+      t0 = Date.now();
+      await api(`/api/styles/refs/${ref.id}/analyze`, { method: 'POST', body: '{}' });
+      done = await until(`analysis ${s.id}`, async () => { const r = await refOf(ref.id); progressSeen.add(r.analysis.progress); if (r.analysis.status === 'failed') throw new Error(r.analysis.error); return r.analysis.status === 'done' ? r : null; });
+      wall = Date.now() - t0;
+      await sleep(400);
+    } finally { await smp.stop(); }
     const rows = smp.rows.filter((r) => r.t >= t0 - 300);
     assert.ok(rows.length >= 2, 'resource samples collected');
     const peakWs = Math.max(...rows.map((r) => r.ws)), peakFf = Math.max(0, ...rows.map((r) => r.ffws));

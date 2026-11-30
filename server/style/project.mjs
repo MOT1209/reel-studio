@@ -27,9 +27,11 @@ export function planFor(p) {
 export const constraintsFor = (plan, duration) => (plan ? styleConstraints(plan, duration) : null);
 
 /** Density + transitions on a storyboard (content untouched). seed: project/chapter id. */
-export function styleStoryboard(sb, plan, seed, keep) {
+// trim: density trimming of item lists — only for a storyboard being generated; restyling an existing one (style
+// or intensity change) never removes scene content, it redraws transitions / title animations only.
+export function styleStoryboard(sb, plan, seed, keep, { trim = false } = {}) {
   if (!plan) return sb;
-  return { ...sb, scenes: assignTransitions(applyDensity(sb.scenes, plan), plan, seed, keep) };
+  return { ...sb, scenes: assignTransitions(trim ? applyDensity(sb.scenes, plan) : sb.scenes, plan, seed, keep) };
 }
 
 /** Records the plan on the project and materialises the renderer's edit fields. */

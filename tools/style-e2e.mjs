@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { makeFixtures } from './style-fixtures.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+fs.mkdirSync(path.join(ROOT, 'output'), { recursive: true }); // results and the exported video land here (git-ignored)
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-stylee2e-'));
 const DATA = path.join(TMP, 'data');
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg', FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
@@ -42,18 +43,30 @@ ff(['-i', FX.mixed.file, '-c', 'copy', F.mkv]);
 ff(['-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=30:d=120', '-f', 'lavfi', '-i', 'sine=f=200:d=120', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '32', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', F.long]);
 ff(['-f', 'lavfi', '-i', 'testsrc=size=1200x900', '-frames:v', '1', F.img]);
 
-// ---- processes ----
+// ---- processes: the fixed ports must be free, and readiness must come from OUR children (never another run's) ----
+const answers = (u) => fetch(u).then(() => true, () => false);
+for (const u of [`${MOCK}/media/_stats`, `${BASE}/api/health`]) if (await answers(u)) throw new Error(`port already in use (${u}) — another run is active; stop it first`);
+/** Waits until url answers while child is alive; a child that exits first fails the start-up. */
+async function ready(child, url, what) {
+  let exited = null;
+  child.once('exit', (c) => { exited = c ?? 'signal'; });
+  for (let i = 0; i < 900; i++) {
+    if (exited !== null) throw new Error(`${what} exited during start-up (${exited})`);
+    if (await answers(url)) return;
+    await sleep(100);
+  }
+  throw new Error(`${what} did not start`);
+}
 const mock = spawn('node', ['tools/mock-apis.mjs'], { cwd: ROOT, env: { ...process.env, MOCK_PORT: String(MOCK_PORT) }, stdio: 'ignore' });
 let srv = null;
 async function startServer() {
   srv = spawn('node', ['server/index.mjs'], { cwd: ROOT, stdio: 'ignore', env: { ...process.env, RS_PORT: String(PORT), RS_DATA_DIR: DATA,
     LLM_BASE_URL: `${MOCK}/v1`, ELEVENLABS_BASE_URL: MOCK, DEEPGRAM_BASE_URL: MOCK, ELEVENLABS_API_KEY: 'mock', ELEVENLABS_VOICE_ID: 'v', DEEPGRAM_API_KEY: 'mock' } });
-  for (let i = 0; i < 900; i++) { try { await fetch(`${BASE}/api/health`); return; } catch { await sleep(100); } }
-  throw new Error('server did not start');
+  await ready(srv, `${BASE}/api/health`, 'server');
 }
 async function killServer() { const p = srv; p.kill('SIGKILL'); await new Promise((r) => (p.exitCode != null || p.signalCode ? r() : p.on('exit', r))); await sleep(300); }
 process.on('exit', () => { for (const p of [srv, mock]) try { p?.kill(); } catch {} });
-for (let i = 0; i < 300; i++) { try { await fetch(`${MOCK}/media/_stats`); break; } catch { await sleep(100); } }
+await ready(mock, `${MOCK}/media/_stats`, 'mock APIs');
 await startServer();
 
 async function upload(file, name = path.basename(file), { analyze = true } = {}) {
@@ -264,7 +277,8 @@ await test('17 · style consistency report on the rendered video (measured), the
   for (const k of ['color', 'captions', 'audio']) assert.equal(r.metrics[k].basis, 'measured', k);
   assert.ok(Number.isFinite(r.overall) && r.overall >= 50, `overall ${r.overall}`);
   console.log('    report:', r.overall, Object.values(r.groups).map((g) => `${g.id} ${g.score}`).join(' · '));
-  const acc = await api(`/api/projects/${PJ.styled.id}/style/accept`, { method: 'POST' });
+  assert.equal((await raw(`/api/projects/${PJ.styled.id}/style/accept`, { method: 'POST', body: '{}' })).status, 409, 'no reportId → refused');
+  const acc = await api(`/api/projects/${PJ.styled.id}/style/accept`, { method: 'POST', body: JSON.stringify({ reportId: r.reportId }) });
   assert.equal(acc.style.accepted.overall, r.overall);
   assert.equal((await raw(`/api/projects/${PJ.plain.id}/style/report`)).status, 409, 'no style → no report');
 });
