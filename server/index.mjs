@@ -172,6 +172,11 @@ async function route(req, res) {
         const caps = publishCapabilities();
         return json(res, 200, { platforms: Object.fromEntries(Object.entries(caps).map(([k, c]) => [k, { ...c, status: publishAdapter(k)?.status() || { configured: false, linked: false, account: null } }])) });
       }
+      if (id === 'compat' && m === 'GET') {
+        const pid = url.searchParams.get('project') || '';
+        if (!P.getProject(pid)) return json(res, 404, { error: 'project not found' });
+        return json(res, 200, await Q.compatReport(pid));
+      }
       if (id === 'jobs' && !b) {
         if (m === 'GET') {
           const q = Object.fromEntries(url.searchParams);
@@ -180,6 +185,7 @@ async function route(req, res) {
         if (m === 'POST') {
           const body = await readJson(req);
           if (!P.getProject(String(body.projectId || ''))) return json(res, 404, { error: 'project not found' });
+          await Q.probeProject(body.projectId); // the compatibility checks read the real file
           const r = Q.createJobs({ projectId: body.projectId, targets: body.platforms ?? body.platform, metadata: body.metadata || {}, scheduledAt: body.scheduledAt, mode: body.mode === 'review' ? 'review' : 'manual', allowDuplicate: body.allowDuplicate === true, onInvalid: body.mode === 'review' ? 'keep' : 'reject' });
           return json(res, r.jobs.length ? 201 : 409, { jobs: r.jobs.map(Q.J.publicJob), refused: r.refused });
         }
@@ -187,6 +193,7 @@ async function route(req, res) {
       if (id === 'jobs' && b) {
         const job = Q.J.getJob(b);
         if (!job) return json(res, 404, { error: 'publishing job not found' });
+        if (m !== 'GET') await Q.probeProject(job.projectId); // edits, approvals and retries re-check the file
         if (!stage && m === 'GET') return json(res, 200, Q.J.publicJob(job));
         if (!stage && m === 'PATCH') return json(res, 200, Q.updateJob(b, await readJson(req)));
         if (m === 'POST' && stage === 'cancel') return json(res, 200, await Q.cancelJob(b));
@@ -326,8 +333,10 @@ async function route(req, res) {
         if (stage === 'cancel') { await P.cancelPublish(id); return json(res, 200, { ok: true }); }
         const body = await readJson(req);
         await P.ensureThumbnails(id); // the chosen design goes up with the video
+        await Q.probeProject(id);
         return json(res, 202, { started: true, ...P.publishProject(id, body) });
       }
+      if (b === 'variant' && m === 'POST') return json(res, 202, await P.makeVariant(id, (await readJson(req)).platform));
       if (b === 'options' && m === 'PUT') {
         const body = await readJson(req);
         // one validated update: an explicit publishMode wins over the old publish switch, and a refused target saves nothing
