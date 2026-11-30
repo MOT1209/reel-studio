@@ -218,8 +218,9 @@ async function dispatch(msg, ctx) {
   const isNote = !('id' in msg);
   const { id, method } = msg;
   if (isNote) return null;
-  const params = msg.params ?? {};
-  if (typeof params !== 'object' || Array.isArray(params)) return rpcErr(id, -32602, 'params must be an object'); // notifications/initialized, notifications/cancelled: nothing to answer
+  const isObj = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+  const params = Object.hasOwn(msg, 'params') ? msg.params : {}; // omitted → {}; null, arrays and scalars are refused
+  if (!isObj(params)) return rpcErr(id, -32602, 'params must be an object'); // notifications/initialized, notifications/cancelled: nothing to answer
   switch (method) {
     case 'initialize': {
       const asked = params.protocolVersion;
@@ -236,8 +237,8 @@ async function dispatch(msg, ctx) {
       if (typeof params.name !== 'string') return rpcErr(id, -32602, 'params.name must be a tool name');
       const tool = BY_NAME.get(params.name);
       if (!tool) return rpcErr(id, -32602, `unknown tool: ${params.name}`);
-      const args = params.arguments ?? {};
-      if (typeof args !== 'object' || Array.isArray(args)) return rpcErr(id, -32602, 'params.arguments must be an object');
+      const args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
+      if (!isObj(args)) return rpcErr(id, -32602, 'params.arguments must be an object');
       const t0 = Date.now();
       const bad = check(tool.inputSchema, args);
       if (bad.length) { logCall({ tool: tool.name, ok: false, ms: 0, out: bad[0] }); return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid arguments: ' + bad.join('; ') }] } }; }

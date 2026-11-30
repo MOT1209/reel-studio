@@ -84,7 +84,10 @@ await test('initialize negotiates the protocol version; notifications get 202; b
   assert.equal(batch.body[1].error.code, -32601);
 });
 await test('malformed params get a JSON-RPC error for that message only; the rest of a batch is kept', async () => {
-  for (const params of [null, [], 'x', 5]) assert.equal((await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params })).body.error.code, -32602, JSON.stringify(params));
+  for (const params of [null, [], 'x', 5]) for (const method of ['tools/call', 'ping', 'tools/list']) assert.equal((await mcp({ jsonrpc: '2.0', id: 3, method, params })).body.error?.code, -32602, `${method} ${JSON.stringify(params)}`);
+  for (const args of [null, [], 'x']) assert.equal((await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_projects', arguments: args } })).body.error?.code, -32602, `arguments ${JSON.stringify(args)}`);
+  assert.deepEqual((await mcp({ jsonrpc: '2.0', id: 3, method: 'ping' })).body.result, {}, 'omitted params are fine');
+  assert.ok(!(await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_projects' } })).body.result.isError, 'omitted arguments are fine');
   assert.equal((await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { arguments: {} } })).body.error.code, -32602, 'missing name');
   assert.equal((await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_projects', arguments: [] } })).body.error.code, -32602, 'array arguments');
   const before = (await call('list_projects', { limit: 200 })).structuredContent.projects.length;
