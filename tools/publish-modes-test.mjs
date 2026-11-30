@@ -46,7 +46,7 @@ async function finishRender(p, { expectJobs = null } = {}) {
   const before = J.listJobs({ projectId: p.id }).length;
   await P.approve(p.id, 'render');
   await until('pipeline settled', () => !P.publicProject(P.getProject(p.id)).running);
-  // the jobs are created after the thumbnails were made (async): wait for them when some are expected
+  // the jobs are created after the thumbnails were made and the file probed (async): wait for them when some are expected
   const mode = P.publicProject(P.getProject(p.id)).publishing.mode;
   if (expectJobs ?? mode !== 'manual') await until('publishing jobs', () => J.listJobs({ projectId: p.id }).length > before, 8000).catch(() => {});
   await sleep(50);

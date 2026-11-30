@@ -538,3 +538,12 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
   dialog.modal .mbody { padding: 10px 12px 14px; }
 }
 @media (max-width: 600px) { #pfForm .two, .mbody:has(#psSel) .two { grid-template-columns: 1fr; } }
+.compat { margin: 8px 0; }
+.compat summary { cursor: pointer; }
+.compattable { width: 100%; border-collapse: collapse; margin-top: 6px; }
+.compattable th, .compattable td { text-align: start; vertical-align: top; padding: 6px 4px; border-top: 1px solid var(--line); }
+.compattable th { white-space: nowrap; font-weight: 600; width: 1%; padding-inline-end: 12px; }
+.compattable td { overflow-wrap: anywhere; }
+.lvl { display: inline-block; width: 1.2em; text-align: center; }
+.lvl-ok { color: var(--success); } .lvl-warning { color: var(--warning); } .lvl-error { color: var(--danger, #e5484d); }
+@media (max-width: 520px) { .compattable th { white-space: normal; width: auto; } .compattable tr { display: grid; } }

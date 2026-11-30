@@ -113,6 +113,7 @@ await test('duplicates: the same render on the same account is refused; "publish
   assert.equal(copy.duplicateOf, first.id);
   assert.equal(Q.createJobs({ projectId: p.id, targets: ['fake-a', 'fake-a'], allowDuplicate: true }).jobs.length, 1, 'one request never makes two of the same');
   await until('copy published', () => job(copy.id).status === 'published');
+  await until('nothing left running', () => J.allJobs().every((j) => !['ready', 'uploading', 'recovering'].includes(j.status))); // the next test blocks uploads
 });
 
 await test('queue order: one upload per account at a time, earliest scheduled time first', async () => {

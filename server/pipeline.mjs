@@ -682,6 +682,27 @@ export function setPublishing(id, { mode, targets } = {}) {
 }
 export function cancelPublish(id) { return Q.cancelProjectJobs(id); }
 
+/** The render preset (server/platforms.mjs) that fits each publishing platform. */
+export const VARIANT_PRESET = { youtube: 'youtube-shorts', tiktok: 'tiktok', instagram: 'instagram-reels', facebook: 'facebook-reels' };
+/**
+ * "Make a version for <platform>": the user's explicit choice (never automatic). It sets the export preset (aspect,
+ * resolution, fps of that platform; the other export settings are kept) and renders again with the normal pipeline.
+ * The new render replaces video.mp4 — the UI asks for confirmation first.
+ */
+export async function makeVariant(id, platform) {
+  const preset = VARIANT_PRESET[platform];
+  if (!preset || !PLATFORMS[preset]) throw httpError(400, 'unknown platform');
+  const p = getProject(id);
+  if (!p) throw httpError(404, 'project not found');
+  if (running.has(id)) throw httpError(409, 'المشروع شغال دلوقتي — استنى لما يخلص');
+  if (Q.J.listJobs({ projectId: id }).some((j) => j.status === 'uploading')) throw httpError(409, 'فيه فيديو بيترفع من المشروع ده — استنى لما يخلص أو الغيه الأول');
+  const { aspect, resolution, fps, platform: _old, ...keep } = p.edit?.export || {};
+  await saveEdit(id, { edit: { export: { ...keep, platform: preset } } });
+  log(p, 'render', `↻ نسخة لـ ${PLATFORMS[preset].name}: ${PLATFORMS[preset].aspect} · ${PLATFORMS[preset].resolution}p`);
+  startPipeline(id); // a series project goes through the series queue, like the other re-runs
+  return publicProject(getProject(id));
+}
+
 // ---- thumbnails ------------------------------------------------------------------
 const thumbing = new Map(); // id → promise of the running generation
 const thumbUploads = new Map(); // id → tail of the queued thumbnail uploads (a re-choice on a published video)
