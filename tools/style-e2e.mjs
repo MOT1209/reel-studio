@@ -277,7 +277,8 @@ await test('17 · style consistency report on the rendered video (measured), the
   for (const k of ['color', 'captions', 'audio']) assert.equal(r.metrics[k].basis, 'measured', k);
   assert.ok(Number.isFinite(r.overall) && r.overall >= 50, `overall ${r.overall}`);
   console.log('    report:', r.overall, Object.values(r.groups).map((g) => `${g.id} ${g.score}`).join(' · '));
-  const acc = await api(`/api/projects/${PJ.styled.id}/style/accept`, { method: 'POST' });
+  assert.equal((await raw(`/api/projects/${PJ.styled.id}/style/accept`, { method: 'POST', body: '{}' })).status, 409, 'no reportId → refused');
+  const acc = await api(`/api/projects/${PJ.styled.id}/style/accept`, { method: 'POST', body: JSON.stringify({ reportId: r.reportId }) });
   assert.equal(acc.style.accepted.overall, r.overall);
   assert.equal((await raw(`/api/projects/${PJ.plain.id}/style/report`)).status, 409, 'no style → no report');
 });

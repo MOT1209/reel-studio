@@ -352,18 +352,26 @@ export function setApprovals(id, approvals) {
  * CONTENT is kept; only the style's transitions are drawn again (restyleScenes: false keeps them too) and the
  * renderer's style fields are re-applied (values the user set by hand win). The render is reset.
  */
+const styleRestarts = new Set(); // projects whose first storyboard run is being restarted for a style change
 export async function setProjectStyle(id, body = {}) {
   const p = getProject(id);
   if (!p) throw httpError(404, 'project not found');
   p.options.style = ST.cleanStyleOption(body);
   // the first storyboard is being generated with the previous style (its plan was taken when the stage started):
   // that run is stopped and the storyboard stage starts again, so the result always follows the style now selected
-  if (!p.storyboard && p.stages.storyboard?.status === 'running') {
-    await stopForEdit(p, 'style change during the storyboard');
-    resetFrom(p, 'storyboard');
-    log(p, 'storyboard', ST.planFor(p).plan ? `style → «${ST.planFor(p).plan.profileName}»: storyboard restarted` : 'style removed: storyboard restarted');
-    save(p);
-    startPipeline(id);
+  if (!p.storyboard && (p.stages.storyboard?.status === 'running' || styleRestarts.has(id))) {
+    // one restart at a time: a second change while the first restart is stopping the run only updates the option
+    // (the restarted stage reads p.options.style when it starts, so it uses the latest choice)
+    if (styleRestarts.has(id)) { save(p); return publicProject(p); }
+    styleRestarts.add(id);
+    try {
+      await stopForEdit(p, 'style change during the storyboard');
+      resetFrom(p, 'storyboard');
+      const { plan: now } = ST.planFor(p);
+      log(p, 'storyboard', now ? `style → «${now.profileName}»: storyboard restarted` : 'style removed: storyboard restarted');
+      save(p);
+      startPipeline(id);
+    } finally { styleRestarts.delete(id); }
     return publicProject(p);
   }
   if (p.storyboard) {
@@ -413,11 +421,14 @@ export async function styleReport(id, { rendered = true } = {}) {
       if (now && `${now.size}-${Math.round(now.mtimeMs)}` === key) p.styleCheck = { key, digest: A, at: new Date().toISOString() }; // still that file
     }
   }
+  // the style can change while the MP4 was being measured: the report always uses the style applied NOW
+  const cur = p.style?.plan;
+  if (!cur) throw httpError(409, 'الأسلوب اتشال أثناء القياس');
   let rdTheme = null;
   try { rdTheme = renderData(p).theme; } catch {}
-  const report = buildReport({ p, plan, profile: getProfile(plan.profileId), A, rdTheme });
+  const report = buildReport({ p, plan: cur, profile: getProfile(cur.profileId), A, rdTheme });
   report.reportId = crypto.randomBytes(6).toString('hex');
-  p.styleReport = { id: report.reportId, at: report.at, overall: report.overall, rendered: report.rendered, groups: Object.fromEntries(Object.values(report.groups).map((g) => [g.id, g.score])) };
+  p.styleReport = { id: report.reportId, styleAt: p.style.appliedAt, at: report.at, overall: report.overall, rendered: report.rendered, groups: Object.fromEntries(Object.values(report.groups).map((g) => [g.id, g.score])) };
   save(p);
   return report;
 }
@@ -431,7 +442,8 @@ export function acceptStyleReport(id, { reportId } = {}) {
   if (!p) throw httpError(404, 'project not found');
   if (!p.style?.plan) throw httpError(409, 'المشروع ده مفيهوش أسلوب قناة');
   if (!p.styleReport) throw httpError(409, 'اعمل تقرير التطابق الأول');
-  if (reportId && reportId !== p.styleReport.id) throw httpError(409, 'التقرير اتغيّر من ساعة ما فتحته — حدّث التقرير وبعدين اقبل');
+  // the exact report the user saw is required; a newer report, or a style changed since, makes it stale
+  if (!reportId || reportId !== p.styleReport.id || p.styleReport.styleAt !== p.style.appliedAt) throw httpError(409, 'التقرير اتغيّر من ساعة ما فتحته — حدّث التقرير وبعدين اقبل');
   p.style.accepted = { at: new Date().toISOString(), overall: p.styleReport.overall ?? null, rendered: !!p.styleReport.rendered, reportId: p.styleReport.id };
   log(p, 'render', `✓ style result accepted${p.style.accepted.overall != null ? ` (${p.style.accepted.overall}%)` : ''}`);
   save(p);

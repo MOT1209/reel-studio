@@ -364,6 +364,16 @@ await test('a profile keeps working after one of its reference videos is deleted
   assert.equal(s.thumbRef, null);
 });
 
+await test('a profile saved with invalid manual paths (older import) stays editable; the paths are cleaned on save', async () => {
+  const ready = (await api('/api/styles/refs')).refs.find((r) => r.analysis.status === 'done' && !r.stale);
+  const p = await api('/api/styles/profiles', { method: 'POST', body: JSON.stringify({ name: 'قديم', refIds: [ready.id] }) });
+  const f = path.join(DATA, 'styles', 'profiles', `${p.id}.json`);
+  const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.manual = ['name', 'references', 'editing.medianShotDuration']; fs.writeFileSync(f, JSON.stringify(j));
+  const e = await api(`/api/styles/profiles/${p.id}`, { method: 'PATCH', body: JSON.stringify({ description: 'اتعدل' }) });
+  assert.deepEqual(e.manual, ['editing.medianShotDuration']);
+  assert.equal((await api(`/api/styles/profiles/${p.id}/duplicate`, { method: 'POST', body: '{}' })).manual.length, 1);
+});
+
 await stopServer();
 fs.writeFileSync(path.join(TMP, 'results.json'), JSON.stringify(results, null, 1));
 console.log(`\n${n} style tests passed${failed ? `, ${failed} FAILED` : ''} · results: ${path.join(TMP, 'results.json')}`);

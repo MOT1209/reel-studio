@@ -326,7 +326,7 @@ async function route(req, res) {
       if (b === 'cancel' && m === 'POST') return json(res, 200, { cancelled: await P.cancel(id) });
       if (b === 'approvals' && m === 'PUT') { P.setApprovals(id, await readJson(req)); return json(res, 200, P.publicProject(p)); }
       if (b === 'style' && m === 'PUT') return json(res, 200, await P.setProjectStyle(id, await readJson(req)));
-      if (b === 'style' && stage === 'accept' && m === 'POST') return json(res, 200, P.acceptStyleReport(id, (await readJson(req).catch(() => null)) || {}));
+      if (b === 'style' && stage === 'accept' && m === 'POST') return json(res, 200, P.acceptStyleReport(id, await readJson(req)));
       if (b === 'style' && stage === 'report' && m === 'GET') return json(res, 200, await P.styleReport(id, { rendered: url.searchParams.get('rendered') !== '0' }));
       if (b === 'voice-mode' && m === 'PUT') { await P.setVoiceMode(id, (await readJson(req)).mode); return json(res, 200, P.publicProject(p)); }
       if (b === 'upload' && m === 'POST') {

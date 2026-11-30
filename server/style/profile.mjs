@@ -152,7 +152,9 @@ export function getProfile(id) {
   if (!ID.test(String(id || ''))) return null;
   try { return JSON.parse(fs.readFileSync(file(id), 'utf8')); } catch { return null; }
 }
-function save(p) { assertValid(p); writeFileAtomic(file(p.id), JSON.stringify(p, null, 1)); return p; }
+// every save path (create, edit, rebuild, duplicate, import) keeps only valid manual paths — a profile imported
+// before the rule existed stays editable instead of failing validation
+function save(p) { p.manual = cleanManual(p.manual); assertValid(p); writeFileAtomic(file(p.id), JSON.stringify(p, null, 1)); return p; }
 export function listProfiles() {
   if (!fs.existsSync(PROFILES_DIR)) return [];
   return fs.readdirSync(PROFILES_DIR).filter((f) => /^[a-f0-9]{12}\.json$/.test(f)).map((f) => getProfile(f.slice(0, 12))).filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
