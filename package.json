@@ -51,7 +51,9 @@
     "test:style-storyboard": "node tools/style-storyboard-test.mjs",
     "test:style-render": "node tools/style-render-test.mjs",
     "test:style-validate": "node tools/style-validate-test.mjs",
-    "test:style-ui": "node tools/style-ui-test.mjs"
+    "test:style-ui": "node tools/style-ui-test.mjs",
+    "test:style-perf": "node tools/style-perf-test.mjs",
+    "test:style-e2e": "node tools/style-e2e.mjs"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.546",
