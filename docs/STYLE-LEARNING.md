@@ -101,7 +101,7 @@ is deleted immediately; leftovers from a crash are removed at start-up; the anal
 | 7 consistency validator | `npm run test:style-validate` | 9 / 9 |
 | 8 UI (Playwright, desktop + mobile) | `npm run test:style-ui` | 11 / 11 |
 | 9 performance | `npm run test:style-perf` | 8 / 8 (analysis 3–5× faster than real time, RAM flat in video length, cancel < 2 s, no temp files) |
-| 10 end to end, 17 scenarios | `npm run test:style-e2e` | 15 / 16 on the first run — every scenario worked; the one failure was a wrong assertion about the `publishing` field (it describes the setting, it is not a publish record), fixed; consistency report on the rendered video: 95 % |
+| 10 end to end, 17 scenarios | `npm run test:style-e2e` | 16 / 16 (first run 15/16: a wrong assertion about the `publishing` field — it describes the setting, not a publish record — fixed and re-run); consistency report on the rendered video: 95 % |
 
 Bugs found by running and fixed: storyboard test never exited; caption size not re-sized on an aspect change; a
 hand-set value could be overwritten by re-applying a style; a footage colour measured as "background" flooded the
