@@ -81,4 +81,6 @@ export function open(dir, value, label = 'secret') {
 }
 
 export function protection(dir) { try { return masterKey(dir).protection; } catch { return 'unavailable'; } }
+/** Warms up the master key cache (useful on Windows so DPAPI cold-start does not stall the first API call). */
+export function warmUp(dir) { try { masterKey(dir); return true; } catch { return false; } }
 export const _resetForTests = () => { cache = null; warned.clear(); };

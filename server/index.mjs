@@ -2,7 +2,8 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, getSettings, getPublicSettings, updateSettings, deleteSecret, resolveFonts } from './settings.mjs';
+import { ROOT, DATA_DIR, getSettings, getPublicSettings, updateSettings, deleteSecret, resolveFonts } from './settings.mjs';
+import { warmUp as warmVault } from './vault.mjs';
 import { listVoices, testLlm, testElevenLabs, testDeepgram, testOpenAITts } from './apis.mjs';
 import { STYLE_FILE, EXAMPLES_DIR, readExamples } from './text.mjs';
 import { youtubeStatus, startAuth, finishAuth, unlinkYoutube, setDefaultChannel } from './youtube.mjs';
@@ -21,6 +22,7 @@ import * as AR from './arabic.mjs';
 import { buildCues, toSrt, toVtt } from './subtitles.mjs';
 import * as F from './fonts.mjs';
 import * as A from './assets.mjs';
+import { analyzeBeats } from './beats.mjs';
 import * as PV from './providers.mjs';
 import * as SK from './skills.mjs';
 import * as MCP from './mcp.mjs';
@@ -249,6 +251,10 @@ async function route(req, res) {
       if (b === 'file') return sendFile(req, res, A.assetFile(asset), { cache: 'max-age=86400' });
       if (b === 'thumb' && asset.thumb) return sendFile(req, res, path.join(A.assetDir(id), 'thumb.jpg'), { cache: 'max-age=86400' });
       if (b === 'scaled') return sendFile(req, res, await A.scaledFile(asset, url.searchParams.get('max')), { cache: 'max-age=86400' });
+      if (b === 'beats' && m === 'GET') {
+        if (!['audio', 'video'].includes(asset.kind)) throw P.httpError(400, 'beat analysis requires an audio or video asset');
+        return json(res, 200, await analyzeBeats(A.assetFile(asset)));
+      }
     }
     if (a === 'providers') {
       if (!id && m === 'GET') return json(res, 200, PV.providerStatus());
@@ -480,6 +486,7 @@ const interruptedRefs = initStyles();
 if (interruptedRefs) slog('warn', `${interruptedRefs} reference analysis(es) were interrupted by the last shutdown`);
 server.listen(PORT, HOST, async () => {
   P.startPublishing(); // resumes uploads interrupted by the last shutdown, starts scheduled jobs
+  setImmediate(() => warmVault(DATA_DIR)); // avoid DPAPI cold-start stalling the first authenticated request
   const ff = await checkFfmpeg();
   console.log(`Reel Studio v3 → http://${HOST}:${PORT}`);
   if (!ff) console.warn('⚠ ffmpeg not found in PATH (set FFMPEG_PATH) — rendering will fail.');

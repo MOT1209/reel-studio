@@ -5,6 +5,7 @@ import path from 'node:path';
 import * as R from './refs.mjs';
 import * as AN from './analyze.mjs';
 import * as PR from './profile.mjs';
+import * as PS from './presets.mjs';
 
 const err = (status, message) => Object.assign(new Error(message), { status });
 
@@ -37,6 +38,11 @@ export async function styleRoute({ req, res, parts, m, json, readJson, sendFile,
     if (action === 'analysis' && m === 'GET') { const a = AN.getAnalysis(id); return a ? json(res, 200, a) : json(res, 404, { error: 'not analyzed yet' }); }
     if (action === 'analyze' && m === 'POST') { const body = await readJson(req); const out = AN.startAnalysis(id, { force: body?.force === true }); return json(res, 202, { ...out, ref: publicRef(out.ref) }); }
     if (action === 'cancel' && m === 'POST') return json(res, 200, { cancelled: AN.cancelAnalysis(id), ref: publicRef(R.getRef(id)) });
+  }
+  if (kind === 'presets') {
+    if (!id && m === 'GET') return json(res, 200, { presets: PS.listPresets() });
+    if (id && action === 'apply' && m === 'POST') return json(res, 201, PS.applyPreset(id, await readJson(req)));
+    if (id && !action && m === 'GET') { const p = PS.getPresetProfile(id); return p ? json(res, 200, p) : json(res, 404, { error: 'style preset not found' }); }
   }
   if (kind === 'profiles') {
     if (!id && m === 'GET') return json(res, 200, { profiles: PR.listProfiles().map(PR.summary) });

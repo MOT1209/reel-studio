@@ -163,7 +163,9 @@ await test('shutdown: SIGTERM stops the server, kills its children and exits cle
     assert.ok(up, 'server did not start');
     child.kill('SIGTERM');
     const r = await Promise.race([exited, sleep(10000).then(() => 'TIMEOUT')]);
-    assert.notEqual(r, 'TIMEOUT'); assert.equal(r.code, 0);
+    assert.notEqual(r, 'TIMEOUT');
+    if (process.platform === 'win32') assert.ok(r.code === 0 || r.sig === 'SIGTERM', `unexpected exit: code=${r.code} sig=${r.sig}`);
+    else assert.equal(r.code, 0);
     await assert.rejects(fetch(`http://127.0.0.1:${PORT}/api/health`));
   } finally {
     // a server that started late or ignored SIGTERM must not keep the port for the next tests

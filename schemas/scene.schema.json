@@ -34,7 +34,7 @@
       "required": ["type", "template", "at", "title", "items"],
       "properties": {
         "type": { "enum": ["intro", "question", "concept", "process", "compare", "stat", "recap"] },
-        "template": { "enum": ["body", "zoom", "flow", "cycle", "timeline", "chart", "layers", "cards", "meter", "photo", "type"] },
+        "template": { "enum": ["body", "zoom", "flow", "cycle", "timeline", "chart", "layers", "cards", "meter", "photo", "type", "split", "code"] },
         "at": { "type": "integer", "minimum": 0, "description": "index of the word where the scene starts" },
         "title": { "type": "string", "maxLength": 40 },
         "items": { "type": "array", "maxItems": 5, "items": { "$ref": "#/definitions/item" } },
