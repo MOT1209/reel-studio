@@ -2,22 +2,22 @@
 import { resolveIconKey } from './icons.mjs';
 
 export const TYPES = ['intro', 'question', 'concept', 'process', 'compare', 'stat', 'recap'];
-export const TEMPLATES = ['body', 'zoom', 'flow', 'cycle', 'timeline', 'chart', 'layers', 'cards', 'meter', 'photo', 'type'];
+export const TEMPLATES = ['body', 'zoom', 'flow', 'cycle', 'timeline', 'chart', 'layers', 'cards', 'meter', 'photo', 'type', 'split', 'code'];
 export const BGS = ['card', 'full'];
 export const TONES = ['accent', 'blue', 'success', 'warning', 'underline'];
 /** Animation presets a scene may choose (null = the project default). Implemented in public/render.js. */
 export const SCENE_TRANSITIONS = ['push', 'fade', 'zoom', 'slide', 'wipe', 'rise', 'none'];
 export const TITLE_ANIMS = ['rise', 'fade', 'pop', 'words', 'none'];
-export const ITEM_RANGE = { body: [1, 1], zoom: [2, 2], flow: [2, 4], cycle: [3, 5], timeline: [2, 5], chart: [2, 5], layers: [2, 5], cards: [1, 3], meter: [0, 1], photo: [0, 2], type: [0, 3] };
+export const ITEM_RANGE = { body: [1, 1], zoom: [2, 2], flow: [2, 4], cycle: [3, 5], timeline: [2, 5], chart: [2, 5], layers: [2, 5], cards: [1, 3], meter: [0, 1], photo: [0, 2], type: [0, 3], split: [2, 2], code: [1, 5] };
 
 const TYPE_DEFAULT = { intro: 'zoom', question: 'cards', concept: 'zoom', process: 'flow', compare: 'cards', stat: 'meter', recap: 'cards' };
 const ITEMS = ITEM_RANGE;
 const ALT = {
   body: ['zoom', 'cards'], zoom: ['cards', 'layers'], flow: ['timeline', 'cycle', 'cards'], cycle: ['flow', 'cards'],
   timeline: ['flow', 'cards'], chart: ['cards', 'meter'], layers: ['cards', 'flow'], cards: ['layers', 'flow', 'zoom'], meter: ['chart', 'cards'],
-  photo: ['cards', 'type'], type: ['cards', 'zoom'],
+  photo: ['cards', 'type'], type: ['cards', 'zoom'], split: ['cards', 'chart'], code: ['flow', 'type'],
 };
-const TEMPLATE_ALIAS = { image: 'photo', picture: 'photo', video: 'photo', footage: 'photo', text: 'type', quote: 'type', typography: 'type', headline: 'type', news: 'type', compare: 'cards', versus: 'cards', card: 'cards', bars: 'chart', bar: 'chart', gauge: 'meter', organ: 'body', anatomy: 'body', macro: 'zoom', micro: 'zoom', steps: 'flow', process: 'flow', loop: 'cycle', stack: 'layers', history: 'timeline' };
+const TEMPLATE_ALIAS = { image: 'photo', picture: 'photo', video: 'photo', footage: 'photo', text: 'type', quote: 'type', typography: 'type', headline: 'type', news: 'type', compare: 'cards', versus: 'split', beforeafter: 'split', diff: 'split', terminal: 'code', cli: 'code', snippet: 'code', card: 'cards', bars: 'chart', bar: 'chart', gauge: 'meter', organ: 'body', anatomy: 'body', macro: 'zoom', micro: 'zoom', steps: 'flow', process: 'flow', loop: 'cycle', stack: 'layers', history: 'timeline' };
 const MIN_SCENE_SEC = 1.2;
 /** Scene cap for one storyboard. Long videos are split into chapters (see chapters.mjs) instead of one huge board. */
 export const MAX_SCENES = 30;
@@ -48,6 +48,8 @@ Templates (pick the one that best SHOWS what is being said):
 - meter: one number on a gauge. "value", "max", "unit", optional 1 item as label.
 - photo: a real photo/video of the subject fills the card (places, animals, objects, events). 0–2 items as captions. Needs a good "query".
 - type: animated typography — the title and up to 3 short phrases appear big (a definition, a quote, a key sentence, a news-style headline).
+- split: side-by-side before/after or A vs B split comparison. Exactly 2 items.
+- code: animated terminal / code card — 1–5 short lines typed out sequentially (great for tech/AI/science commands or formulas).
 Every scene also has "query": 2–4 English keywords to find a matching stock photo or video for it.
 Rules:
 - About ${target} scenes for ${duration.toFixed(1)} s. Each scene lasts at least ${MIN_SCENE_SEC}s. The first scene is type "intro" at 0.
@@ -68,7 +70,7 @@ export function sceneMessages({ title, words, scene, prev, next, hint, style = n
     { role: 'system', content: `[[TASK:SCENE]]
 You redesign ONE scene of a science-explainer reel storyboard. Return ONLY one JSON object (no prose, no code fences):
 {"type":..., "template":..., "title":"<short Arabic headline ≤ 4 words>", "query":"<English stock keywords>", "items":[{"label":"<Arabic ≤ 3 words>","icon":"<simple English noun>","value":<number|null>,"at":<wordIndex|null>}], "organ":"<body only>", "value":<meter only>, "max":<meter only>, "unit":"<meter/chart>", "transition":"push|fade|zoom|slide|wipe|rise|none", "titleAnim":"rise|fade|pop|words|none"}
-Templates: body, zoom, flow, cycle, timeline, chart, layers, cards, meter, photo, type (same rules as the full storyboard: item counts per template, chart needs numbers, meter needs value).
+Templates: body, zoom, flow, cycle, timeline, chart, layers, cards, meter, photo, type, split, code (same rules as the full storyboard: item counts per template, chart needs numbers, meter needs value).
 Pick a DIFFERENT angle than the current scene unless the hint says otherwise. Item "at" values must be word indices from the list below.${style ? `\n\n${style.text.replace(/\nSTYLE MIX:.*$/, '')}` : ''}` },
     { role: 'user', content: `TITLE: ${title}
 PREVIOUS SCENE: ${prev ? JSON.stringify({ type: prev.type, template: prev.template, title: prev.title }) : 'none'}

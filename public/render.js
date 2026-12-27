@@ -662,6 +662,107 @@
     });
   };
 
+  // split: side-by-side before/after comparison (2 items: right = A/before, left = B/after)
+  T.split = (sc, t) => {
+    const rt = itemTimes(sc);
+    const items = sc.items.slice(0, 2);
+    const pad = 28, top = TOP + 12, h = SH - top - 34, w = (SW - pad * 2) / 2;
+    const mid = SW / 2;
+    const cols = [C.warning, C.success];
+    items.forEach((it, k) => {
+      const st = el(t, rt[k] ?? sc.start + k * 0.4);
+      const x = k === 0 ? mid : pad; // RTL: item 0 on the right
+      const col = cols[k % 2];
+      const slide = st.on ? (1 - st.e) * (k === 0 ? 40 : -40) : 0;
+      ctx.save();
+      ctx.globalAlpha *= st.on ? st.e : 0.2;
+      ctx.translate(slide, 0);
+      rrect(x + (k === 0 ? 6 : 0), top, w - 6, h, 22);
+      ctx.fillStyle = hexA(col, st.on ? 0.1 : 0.04); ctx.fill();
+      ctx.lineWidth = 2.5; ctx.strokeStyle = hexA(col, st.on ? 0.55 : 0.25);
+      if (!st.on) ctx.setLineDash([7, 7]);
+      ctx.stroke(); ctx.setLineDash([]);
+      // top accent strip
+      if (st.on) { ctx.fillStyle = col; rrect(x + w * 0.25 + (k === 0 ? 6 : 0), top, w * 0.5 - 6, 6, 3); ctx.fill(); }
+      const cx = x + w / 2 + (k === 0 ? 3 : -3);
+      const ir = 72;
+      ctx.beginPath(); ctx.arc(cx, top + h * 0.34, ir, 0, Math.PI * 2);
+      ctx.fillStyle = hexA(col, st.on ? 0.14 : 0.05); ctx.fill();
+      icon(it.icon || (k === 0 ? 'x' : 'check'), cx, top + h * 0.34, ir * 1.1, st.on ? col : C.sec);
+      if (it.value != null) text(String(it.value), cx, top + h * 0.62, { size: 46, color: col, weight: 800 });
+      textBlock(it.label, cx, it.value != null ? top + h * 0.77 : top + h * 0.7, w - 36, { size: 30, color: st.on ? C.text : C.sec, maxLines: 2 });
+      ctx.restore();
+    });
+    // center vertical divider + badge
+    const kd = eInOut(prog(t, sc.start + 0.15, 0.5));
+    ctx.save();
+    ctx.strokeStyle = hexA(C.accent, 0.8); ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(mid, top); ctx.lineTo(mid, top + h * kd); ctx.stroke();
+    const bs = el(t, rt[1] ?? sc.start + 0.35);
+    ctx.globalAlpha *= bs.on ? bs.e : 0.35;
+    ctx.translate(mid, top + h * 0.5); ctx.scale(bs.on ? bs.k : 1, bs.on ? bs.k : 1);
+    ctx.beginPath(); ctx.arc(0, 0, 32, 0, Math.PI * 2);
+    ctx.fillStyle = C.bg; ctx.fill(); ctx.strokeStyle = C.accent; ctx.lineWidth = 2.5; ctx.stroke();
+    text('⇄', 0, 2, { size: 28, color: C.accent });
+    ctx.restore();
+  };
+
+  // code: animated terminal / code block — lines type out on their word onsets
+  T.code = (sc, t) => {
+    const rt = itemTimes(sc);
+    const items = sc.items.length ? sc.items : [{ label: sc.title || 'npm start', icon: 'code' }];
+    const pad = 34, top = TOP + 16, w = SW - pad * 2, h = SH - top - 34;
+    const hdrH = 44;
+    // window frame
+    ctx.save();
+    rrect(pad, top, w, h, 20);
+    ctx.fillStyle = hexA('#0A0E14', 0.94); ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = hexA(C.sec, 0.35); ctx.stroke();
+    // title bar
+    ctx.fillStyle = hexA(C.elev, 0.9);
+    rrect(pad, top, w, hdrH, 20); ctx.fill();
+    ctx.fillRect(pad, top + hdrH - 12, w, 12);
+    const dotCols = ['#FF5F56', '#FFBD2E', '#27C93F'];
+    dotCols.forEach((dc, i) => {
+      ctx.beginPath(); ctx.arc(pad + 26 + i * 24, top + hdrH / 2, 7, 0, Math.PI * 2);
+      ctx.fillStyle = dc; ctx.fill();
+    });
+    if (sc.unit) text(sc.unit, pad + w / 2, top + hdrH / 2 + 1, { size: 18, color: C.sec, weight: 400 });
+    const innerTop = top + hdrH + 24;
+    const rowH = Math.min(72, (h - hdrH - 44) / Math.max(1, items.length));
+    let activeIdx = -1;
+    items.forEach((_, i) => { if (t >= (rt[i] ?? sc.start + i * 0.45)) activeIdx = i; });
+    items.forEach((it, i) => {
+      const start = rt[i] ?? sc.start + i * 0.45;
+      const elapsed = Math.max(0, t - start);
+      const raw = String(it.label || '');
+      const chars = Math.min(raw.length, Math.floor(elapsed * 26));
+      const shown = t >= start ? raw.slice(0, chars) : '';
+      const y = innerTop + i * rowH + rowH / 2;
+      const lineNum = String(i + 1).padStart(2, '0');
+      const isCmd = /^(\$|>|#|\/\/)/.test(raw.trim());
+      const col = i === activeIdx ? C.accent : isCmd ? C.blue : C.text;
+      // subtle active row highlight
+      if (i === activeIdx) {
+        ctx.fillStyle = hexA(C.accent, 0.08);
+        rrect(pad + 12, y - rowH * 0.4, w - 24, rowH * 0.8, 10); ctx.fill();
+      }
+      ctx.font = `500 22px "JetBrains Mono", "Cascadia Code", Consolas, monospace`;
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = hexA(C.sec, 0.5);
+      ctx.fillText(lineNum, pad + 26, y);
+      const cursor = i === activeIdx && (chars < raw.length || Math.floor(t * 2.5) % 2 === 0) ? ' ▋' : '';
+      ctx.font = `600 26px "JetBrains Mono", "Cascadia Code", Consolas, monospace`;
+      ctx.fillStyle = t >= start ? col : hexA(C.sec, 0.2);
+      const textX = pad + 72;
+      ctx.save();
+      ctx.beginPath(); ctx.rect(textX, y - rowH / 2, w - (textX - pad) - 24, rowH); ctx.clip();
+      ctx.fillText((shown || (t < start ? '···' : '')) + cursor, textX, y);
+      ctx.restore();
+    });
+    ctx.restore();
+  };
+
   // ---------- overlays (text / image / video clips on their own track) ----------
   function overlayBox(o, mw, mh) {
     const W = DW * o.scale;

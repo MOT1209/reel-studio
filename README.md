@@ -58,7 +58,7 @@ Then open **⚙ Settings** and add the keys you need:
 | **Thumbnail** | After every render: three 1280×720 designs from the most detailed stills of the video, in the project's colors and Arabic font. Mark a word with `*stars*` to color it; the chosen design is uploaded with the video (and replaces the one on YouTube if it is already published). |
 | **Series** | Write several topics, one per line, and each becomes a project with the same length, dialect, platform and approvals. They run one at a time in a single queue (so the LLM and the voice API are not hit all at once); a project that stops for your approval or fails lets the next topic start. The «السلاسل» panel shows the progress and can stop or resume a series. |
 
-**Templates:** `zoom` · `flow` · `cycle` · `timeline` · `chart` · `layers` · `cards` · `meter` · `body` · `photo` · `type`
+**Templates:** `zoom` · `flow` · `cycle` · `timeline` · `chart` · `layers` · `cards` · `meter` · `body` · `photo` · `type` · `split` · `code`
 
 ## Long-form video
 
@@ -80,7 +80,7 @@ A multi-track timeline: **scenes · images/video · text overlays · captions ·
 - **Overlays:** text, images or video with position, size, motion, opacity and a volume level; drag to move or trim.
 - **Keyframes & layers:** x/y, scale, opacity and rotation keyframes with easing; layer order (front/forward/backward/back).
 - **Snapping & grid:** snaps to word/scene/overlay/clip edges and the playhead; optional 0.25 / 0.5 / 1 s grid.
-- **Independent audio tracks:** any library sound with level, in/out points and fades. *(Preview is silent for these; they land in the final render.)*
+- **Independent audio tracks:** any library sound with level, in/out points and fades (played in preview and mixed into the final render).
 - **Captions:** drag any word to retime it, or edit its text.
 - **Order:** drag a slice of the audio to move it earlier/later, insert a silence (picture freezes, music continues), or reset.
 - **Platforms:** each platform sets size and fps, shows the app's "safe area", and warns when the video exceeds its limit.
@@ -256,7 +256,7 @@ data/        projects · assets · fonts · skills · logs        (git-ignored)
 | **الصورة المصغّرة** | بعد كل رندر: 3 تصميمات 1280×720 من أوضح لقطات الفيديو، بألوان المشروع وخطه العربي. حط كلمة بين `*نجمتين*` عشان تتلوّن؛ التصميم المختار بيترفع مع الفيديو (ولو اتنشر بالفعل بيتغيّر على يوتيوب). |
 | **السلسلة** | اكتب كذا موضوع، موضوع في كل سطر، وكل واحد يبقى مشروع بنفس المدة واللهجة والمنصة والموافقات. بيتعملوا واحد ورا التاني في طابور واحد (عشان الـ LLM وخدمة الصوت ما يتضغطوش مرة واحدة)؛ ولو مشروع وقف مستني موافقتك أو فشل، الموضوع اللي بعده بيبدأ. لوحة «السلاسل» بتوريك التقدّم وتقدر توقف السلسلة أو تكمّلها. |
 
-**القوالب:** `zoom` · `flow` · `cycle` · `timeline` · `chart` · `layers` · `cards` · `meter` · `body` · `photo` · `type`
+**القوالب:** `zoom` · `flow` · `cycle` · `timeline` · `chart` · `layers` · `cards` · `meter` · `body` · `photo` · `type` · `split` · `code`
 
 ## الفيديو الطويل
 
@@ -278,7 +278,7 @@ data/        projects · assets · fonts · skills · logs        (git-ignored)
 - **عناصر فوق الفيديو:** نص أو صورة أو فيديو بالمكان والحجم والحركة والشفافية ومستوى صوت؛ اسحب للتحريك أو للقص.
 - **كي فريمات وطبقات:** إزاحة أفقية/رأسية وحجم وشفافية ودوران بسلاسة (خطي / بطيء البداية / بطيء النهاية / الاتنين / ثبات)، وترتيب الطبقات.
 - **مغناطيس وشبكة:** لزق على حواف الكلمات والمشاهد والعناصر والمقاطع والمؤشر، وشبكة 0.25 / 0.5 / 1 ث اختيارية.
-- **مسارات صوت مستقلة:** أي صوت من المكتبة بمستوى وبداية ونهاية وظهور/اختفاء. *(المعاينة مش بتشغّلها؛ بتظهر في الرندر النهائي.)*
+- **مسارات صوت مستقلة:** أي صوت من المكتبة بمستوى وبداية ونهاية وظهور/اختفاء (تُشغَّل في المعاينة وتُدمَج في الرندر النهائي).
 - **الكابشن:** اسحب أي كلمة لتظبيط توقيتها أو عدّل نصها.
 - **الترتيب:** اسحب جزءًا من الصوت لتقديمه/تأخيره، أو أضف سكوت (الصورة بتقف والموسيقى بتكمّل)، أو ارجع للترتيب الأصلي.
 - **المنصات:** كل منصة بتحدد المقاس والفريمات، وبتوريك «منطقة الأمان»، وبتنبّه لو الفيديو أطول من حدها.

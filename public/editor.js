@@ -4,8 +4,8 @@
 import { $, $$, esc, api, act, toast, fmtTime } from './ui.js';
 import { pickAsset } from './views/library.js';
 
-const TEMPLATES = ['zoom', 'flow', 'cycle', 'timeline', 'chart', 'layers', 'cards', 'meter', 'body', 'photo', 'type'];
-const TPL_AR = { zoom: 'تكبير', flow: 'تسلسل', cycle: 'دورة', timeline: 'خط زمني', chart: 'رسم بياني', layers: 'طبقات', cards: 'كروت', meter: 'عدّاد', body: 'جسم الإنسان', photo: 'صورة/فيديو', type: 'نص متحرك' };
+const TEMPLATES = ['zoom', 'flow', 'cycle', 'timeline', 'chart', 'layers', 'cards', 'meter', 'body', 'photo', 'type', 'split', 'code'];
+const TPL_AR = { zoom: 'تكبير', flow: 'تسلسل', cycle: 'دورة', timeline: 'خط زمني', chart: 'رسم بياني', layers: 'طبقات', cards: 'كروت', meter: 'عدّاد', body: 'جسم الإنسان', photo: 'صورة/فيديو', type: 'نص متحرك', split: 'مقارنة قبل/بعد', code: 'كود / تيرمينال' };
 const TYPES = ['intro', 'question', 'concept', 'process', 'compare', 'stat', 'recap'];
 const TYPE_AR = { intro: 'بداية', question: 'سؤال', concept: 'فكرة', process: 'خطوات', compare: 'مقارنة', stat: 'أرقام', recap: 'خلاصة' };
 const STYLE_AR = { boxed: 'مربع', karaoke: 'كاريوكي', minimal: 'بسيط', outline: 'إطار' };

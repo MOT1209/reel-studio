@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-robust-'));
@@ -68,8 +68,14 @@ const fakeFfCmd = path.join(TMP, process.platform === 'win32' ? 'ff-dies.cmd' : 
 fs.writeFileSync(fakeFfCmd, process.platform === 'win32' ? `@node "${fakeFf}"\r\n` : `#!/bin/sh\nexec node "${fakeFf}"\n`, { mode: 0o755 });
 
 await test('render: ffmpeg dying mid-render rejects instead of hanging', async () => {
-  const r = spawn(process.execPath, ['-e', `
-    import('${path.join(ROOT, 'server/render.mjs').replace(/\\/g, '/')}').then(({renderFrames}) =>
+  // On Windows, Node 20+ refuses to spawn .cmd files directly without shell:true (EINVAL, CVE-2024-27980).
+  // Intercept spawn in the test child so the fake ffmpeg script runs directly via process.execPath.
+  const winShim = process.platform === 'win32'
+    ? `import cp from 'node:child_process'; import mod from 'node:module'; const _sp = cp.spawn; cp.spawn = (c, a, o) => c === ${JSON.stringify(fakeFfCmd)} ? _sp(process.execPath, [${JSON.stringify(fakeFf)}], o) : _sp(c, a, o); mod.syncBuiltinESMExports();`
+    : '';
+  const r = spawn(process.execPath, ['--input-type=module', '-e', `
+    ${winShim}
+    import(${JSON.stringify(pathToFileURL(path.join(ROOT, 'server/render.mjs')).href)}).then(({renderFrames}) =>
       renderFrames({ url: ${JSON.stringify(page(''))}, out: ${JSON.stringify(path.join(TMP, 'x.mp4'))}, duration: 8, fps: 30 }))
       .then(() => { console.log('RESOLVED'); process.exit(0); }, (e) => { console.log('REJECTED ' + e.message); process.exit(0); });`],
   { env: { ...process.env, FFMPEG_PATH: fakeFfCmd, RS_RENDER_WORKERS: '2' } });
